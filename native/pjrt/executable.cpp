@@ -79,17 +79,17 @@ struct Program {
 };
 
 using Compiler = int (*)(const char* code, size_t code_size, Program* builder);
-Compiler compiler = nullptr;
+constinit Compiler compiler = nullptr;
 
 // Runs host function `id` on the contents of its buffers; on failure returns
 // nonzero and writes a message of at most `capacity` bytes.
 using Host = int (*)(int id, void* const* data, size_t count, char* message, size_t capacity);
-Host host = nullptr;
+constinit Host host = nullptr;
 
 // Host functions of destroyed programs, for palladium._pjrt to forget. A
 // program may be destroyed while the interpreter shuts down, so it does not
 // call into Python itself.
-std::mutex released_mutex;
+constinit std::mutex released_mutex;
 std::vector<int>& released() {
     static auto* ids = new std::vector<int>;  // leaked: programs may outlive statics
     return *ids;
@@ -138,7 +138,7 @@ EXPORT void pp_error(Program* p, int code, const char* message) {
 // Adds a slot and returns its id; parameters number in the order they are added.
 EXPORT int pp_slot(Program* p, int kind, int type, const int64_t* dims, size_t rank,
                    const void* data, size_t data_size) {
-    Slot slot{(Slot::Kind)kind, (PJRT_Buffer_Type)type, {dims, dims + rank}};
+    Slot slot{.kind = (Slot::Kind)kind, .type = (PJRT_Buffer_Type)type, .dims = {dims, dims + rank}};
     slot.bytes = element_size(slot.type);
     for (int64_t d : slot.dims) slot.bytes *= (size_t)d;
     if (kind == Slot::Parameter) slot.parameter = p->num_parameters++;
@@ -266,8 +266,12 @@ PJRT_Error* new_output(PJRT_Device* device, const Slot& slot, PJRT_Buffer** out,
 // oldest beyond kMaxInFlight, so a caller running ahead of the GPU reuses
 // pooled buffers instead of allocating for every queued call.
 constexpr size_t kMaxInFlight = 16;
-std::mutex in_flight_mutex;
-std::deque<std::shared_ptr<Completion>> in_flight;
+constinit std::mutex in_flight_mutex;
+std::deque<std::shared_ptr<Completion>>& in_flight_queue() {
+    // Leaked like the other state completion handlers may reach at exit.
+    static auto* queue = new std::deque<std::shared_ptr<Completion>>;
+    return *queue;
+}
 
 // Execution counters for profiling, read through palladium_pjrt_stats. GPU
 // intervals come from completion handlers, which Metal may call out of start
@@ -317,7 +321,7 @@ bool profiling() {
     static const bool on = std::getenv("PALLADIUM_PJRT_PROFILE") != nullptr;
     return on;
 }
-std::mutex profile_mutex;
+constinit std::mutex profile_mutex;
 std::vector<double>& last_profile() {
     static auto* seconds = new std::vector<double>;
     return *seconds;
@@ -325,6 +329,7 @@ std::vector<double>& last_profile() {
 
 void throttle() {
     std::unique_lock lock(in_flight_mutex);
+    auto& in_flight = in_flight_queue();
     while (!in_flight.empty() && (in_flight.front()->ready() || in_flight.size() >= kMaxInFlight)) {
         std::shared_ptr<Completion> oldest = in_flight.front();
         in_flight.pop_front();
@@ -391,6 +396,16 @@ PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device,
         retained.push_back(buffer->storage);
     }
     std::vector<int> donated;
+    // Arguments passed more than once, found in one pass: a step donates
+    // hundreds of arrays, and a count per alias is quadratic in them.
+    std::vector<const PJRT_Buffer*> repeated;
+    if (!p.aliases.empty()) {
+        std::vector<const PJRT_Buffer*> sorted(args, args + num_args);
+        std::ranges::sort(sorted);
+        for (size_t i = 1; i < sorted.size(); ++i) {
+            if (sorted[i] == sorted[i - 1]) repeated.push_back(sorted[i]);
+        }
+    }
     for (auto [parameter, output] : p.aliases) {
         bool allowed = true;
         if (options) {
@@ -399,7 +414,7 @@ PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device,
             }
         }
         // A repeated argument must remain available through its other position.
-        if (std::count(args, args + num_args, args[parameter]) != 1) allowed = false;
+        if (std::ranges::binary_search(repeated, args[parameter])) allowed = false;
         if (!allowed) continue;
         auto storage = args[parameter]->storage;
         copybacks.emplace_back(results[output]->storage.get(), storage.get());
@@ -510,7 +525,7 @@ PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device,
             batch->commit(std::move(finish));
             committed = true;
             std::lock_guard lock(in_flight_mutex);
-            in_flight.push_back(completion);
+            in_flight_queue().push_back(completion);
         } else {
             // Empty work still joins its input readiness below, asynchronously.
             finish(nullptr, 0, 0);
@@ -568,9 +583,18 @@ EXPORT void palladium_pjrt_stats(PalladiumPjrtStats* out, int reset) {
     PoolCounters pool = pool_counters(reset);
     double gpu_busy = s.gpu_busy_folded;
     for (auto [start, end] : s.gpu_busy) gpu_busy += end - start;
-    *out = {s.executions, s.command_buffers, s.launches, s.encode.count(), s.throttle.count(),
-            gpu_busy,     s.gpu_sum,         pool.hits,  pool.misses,   pool.miss_bytes,
-            pool.dropped, pool.miss_seconds.count()};
+    *out = {.executions = s.executions,
+            .command_buffers = s.command_buffers,
+            .launches = s.launches,
+            .encode_seconds = s.encode.count(),
+            .throttle_seconds = s.throttle.count(),
+            .gpu_busy_seconds = gpu_busy,
+            .gpu_sum_seconds = s.gpu_sum,
+            .pool_hits = pool.hits,
+            .pool_misses = pool.misses,
+            .allocated_bytes = pool.miss_bytes,
+            .pool_dropped = pool.dropped,
+            .allocation_seconds = pool.miss_seconds.count()};
     if (reset) {
         s.executions = s.command_buffers = s.launches = 0;
         s.encode = s.throttle = {};
