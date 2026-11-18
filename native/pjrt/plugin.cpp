@@ -204,11 +204,13 @@ void Completion::then(std::function<void()> f) {
 
 namespace {
 
-// Free buffers by requested size, up to a quarter of the device's recommended
-// working set (PALLADIUM_POOL_BYTES overrides it, and 0 disables the pool). A
-// release that does not fit evicts the oldest free buffers, so sizes a
-// program stopped using do not keep new sizes out. Leaked, so buffers
-// destroyed during static destruction can still return to it.
+// Free buffers by requested size, up to half of the device's recommended
+// working set (PALLADIUM_POOL_BYTES overrides it, and 0 disables the pool):
+// a training step's arena is one buffer of several gigabytes, and one that
+// does not fit is allocated and zeroed again on every step. A release that
+// does not fit evicts the oldest free buffers, so sizes a program stopped
+// using do not keep new sizes out. Leaked, so buffers destroyed during
+// static destruction can still return to it.
 struct Pool {
     using Free = std::list<std::unique_ptr<Buffer>>;
     std::mutex mutex;
@@ -241,7 +243,7 @@ Pool& pool() {
     static Pool* p = [] {
         auto* p = new Pool;
         p->limit = env_bytes("PALLADIUM_POOL_BYTES",
-                             runtime().recommended_max_working_set_size() / 4);
+                             runtime().recommended_max_working_set_size() / 2);
         return p;
     }();
     return *p;
@@ -633,6 +635,17 @@ PJRT_Api make_api() {
         args->fingerprint = std::hash<std::string>{}(d->kind + "/" +
                                                      std::to_string(d->apple_gpu_family));
         return nullptr;
+    };
+    // Without these, a topology made apart from a client (jax's
+    // get_topology_desc) calls a null pointer.
+    api.PJRT_TopologyDescription_Create =
+        [](PJRT_TopologyDescription_Create_Args*) -> PJRT_Error* {
+        return error(PJRT_Error_Code_UNIMPLEMENTED,
+                     "metal: a topology comes from the client, not from a name");
+    };
+    api.PJRT_TopologyDescription_Deserialize =
+        [](PJRT_TopologyDescription_Deserialize_Args*) -> PJRT_Error* {
+        return error(PJRT_Error_Code_UNIMPLEMENTED, "metal: topologies do not serialize");
     };
     api.PJRT_TopologyDescription_Serialize =
         [](PJRT_TopologyDescription_Serialize_Args*) -> PJRT_Error* {
