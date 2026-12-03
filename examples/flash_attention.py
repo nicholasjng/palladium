@@ -183,10 +183,7 @@ def attention_call(
         Key/value sequence length; None uses the query length.
     logsumexp : bool, optional
         Also return each query row's logsumexp of the scaled scores, shape
-        (batch, heads, query_length), as the backward pass needs. Only the
-        `simdgroup_matrix` schedule stores it, so `compiler_params` then
-        defaults to `dot_general="simdgroup"`, also where "auto" would pick
-        `matmul2d` (M5); query tiles must be a multiple of 32.
+        (batch, heads, query_length), as the backward pass needs.
     call : callable, optional
         Kernel factory, default pl.pallas_call; use palladium.metal_call for CPU FFI
         dispatch.
@@ -212,9 +209,6 @@ def attention_call(
     )
     out_shape = jax.ShapeDtypeStruct(shape, jnp.float32)
     if logsumexp:
-        import palladium
-
-        kwargs.setdefault("compiler_params", palladium.CompilerParams(dot_general="simdgroup"))
         rows = pl.BlockSpec((1, 1, tile_q), lambda b, h, qb: (b, h, qb))
         out_specs = (out_specs, rows)
         out_shape = (out_shape, jax.ShapeDtypeStruct((batch, heads, query_length), jnp.float32))
@@ -452,11 +446,11 @@ def main() -> None:
     shape = (1, 4096, 4, 64)
     rng = np.random.default_rng(0)
     q, k, v = (jnp.asarray(rng.standard_normal(shape, dtype=np.float32)) for _ in range(3))
-    kernel = jax.jit(attention_call(shape, tile_q=16, tile_k=128, call=palladium.metal_call))
+    kernel = jax.jit(attention_call(shape, tile_q=64, tile_k=16, call=palladium.metal_call))
     dense = jax.jit(lambda q, k, v: jax.nn.dot_product_attention(q, k, v))
     expected = reference_attention(np.asarray(q), np.asarray(k), np.asarray(v), causal=False)
 
-    for name, fn in (("palladium (Metal, TensorOps)", kernel), ("jax.nn on CPU", dense)):
+    for name, fn in (("palladium (Metal)", kernel), ("jax.nn on CPU", dense)):
         got = jax.block_until_ready(fn(q, k, v))
         start = time.perf_counter()
         for _ in range(10):

@@ -17,8 +17,8 @@ MLX's kernels for the same products are in ``bench_kernels.py``.
   block, in square tiles, wide tiles and whole rows, as ``gbps`` over two
   reads and one write, to compare with the copy bandwidth.
 - ``bench_pallas_attention``: the example flash attention at 4096 tokens and
-  32 heads of 64, float32, through ``matmul2d`` and ``simdgroup_matrix``, each
-  at a fixed tiling, checked on one head against NumPy. FLOPs
+  32 heads of 64, float32, at a fixed tiling, checked on one head against
+  NumPy. FLOPs
   count 4·heads·tokens²·64, halved for the causal mask.
 
 Kernel rows report GPU time from the command buffer. Each row sets a
@@ -64,7 +64,7 @@ PLMTL_IDS = [
 ATTENTION_SHAPE = (1, 4096, 32, 64)
 ATTENTION_CASES = [
     {"policy": policy, "tile_q": 64, "tile_k": tile_k, "causal": causal}
-    for policy, tile_k in (("tensorops", 64), ("simdgroup", 16))
+    for policy, tile_k in (("simdgroup", 16),)
     for causal in (False, True)
 ]
 ATTENTION_IDS = [

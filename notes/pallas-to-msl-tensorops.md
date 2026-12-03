@@ -53,8 +53,8 @@ architectural references, not drop-in MSL lowerings.
 
 ## Attention schedules
 
-With `simdgroup_matrix` (`_emit_simdgroup`, chosen by `prefer_simdgroup` for
-query tiles of 32 or more rows): SIMD group `sg` owns `tile_q / 4` consecutive
+Attention lowers through `simdgroup_matrix` (`_emit_simdgroup`; query tiles
+are multiples of 32 rows): SIMD group `sg` owns `tile_q / 4` consecutive
 query rows as 8x8 fragment rows, with Q in registers for the whole program.
 Per key step all threads stage K and V tiles (rows padded by 4 floats, which
 keeps the fragment reads free of bank conflicts); each SIMD group then forms
@@ -65,26 +65,8 @@ the A-operand layout of the second product. Two barriers per key step, and
 the causal mask only on blocks crossing the diagonal. 2.10 TFLOPS float32 at
 `[1, 4096, 32, 64]` with 64x16 tiles on an M2.
 
-With `matmul2d`: both MPP matmuls stay; the work between them is spread over the group. SIMD
-group `sg` owns score rows `sg, sg + 4, ...`; lane `l` owns columns
-`l, l + 32, ...`. Each lane reads its BK/32 scaled scores once into
-registers, `simd_max` gives the block max, probabilities are computed in
-registers and written back in place for the value matmul, `simd_sum` gives the
-block sum, and lane 0 commits the row carries plus the accumulator rescale
-factor to `row_scale`. Causal masking and partial key tiles (BK < 32) are lane
-guards on the same path. (The first schedule gave each score row to one lane,
-idling most of the group.)
-
-The output accumulator is the value matmul's destination cooperative tensor,
-declared before the key loop and held in registers throughout. MPP exposes
-each element's coordinates through `get_multidimensional_index`, which a probe
-on an M2 confirmed are exact and distributed over all 128 threads (16
-elements per thread for a 32×64 tile, index order (column, row)). The per-step
-rescale and the final normalizing store use those coordinates, so the
-accumulator never touches threadgroup memory. Barriers stay at three per key
-step.
-
-Measured on the M2 (`[1, 4096, 4, 64]`, f32): 16.6 to 13.8 ms at 32×32, 17.0
-to 11.6 ms at 32×64, and 9.3 ms at 16×128, which the smaller footprint newly
-allows. Staging Q in threadgroup memory was tried and rejected (21.4 ms
-against 14.1 ms at 32×32) because the extra shared bytes cost occupancy.
+The `matmul2d` schedule (both MPP matmuls, scores in threadgroup memory, 1.48
+TFLOPS at the same shape on the M2) was removed: it was the slower one on the
+M2 and by a small margin on the M4 Pro. With it went 16-row query tiles and
+K and V tiles too large to stage (`2 * BK * (D + 4)` floats must fit
+threadgroup memory).

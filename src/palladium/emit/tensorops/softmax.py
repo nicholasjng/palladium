@@ -17,95 +17,13 @@ sum, so the row is NaN either way.
 
 from __future__ import annotations
 
-from palladium.emit.core import Cursor, CVal
+from palladium.emit.core import Cursor
 
 from ._shared import UNROLL
 
 
 def _old_scale(old_max: str, new_max: str, old_sum: str) -> str:
     return f"(0.0f < {old_sum}) ? exp({old_max} - {new_max}) : 0.0f"
-
-
-def emit_online_softmax_simd(
-    cursor: Cursor,
-    scores: CVal,
-    row_max: CVal,
-    row_sum: CVal,
-    row_scale: CVal,
-    scale: str,
-    *,
-    rows: int,
-    columns: int,
-    lanes: int,
-    simdgroups: int,
-    causal_offsets: tuple[str, str] | None = None,
-) -> None:
-    """Emit one update on a score tile in threadgroup memory, rows shared out
-    across SIMD groups.
-
-    Parameters
-    ----------
-    scores : CVal
-        The (rows, columns) score tile, overwritten with probabilities.
-    row_max, row_sum : CVal
-        The (rows,) running maxima and sums, updated.
-    row_scale : CVal
-        Receives each row's `old_scale`, for the caller to rescale the values with.
-    scale : str
-        MSL score-scale expression.
-    lanes, simdgroups : int
-        SIMD-group width and count; group `sg` takes rows `sg`, `sg + simdgroups`, ...
-        and lane `lane` of it the columns `lane`, `lane + lanes`, ...
-    causal_offsets : tuple of str or None, optional
-        Absolute positions of the tile's first key and first query, to mask keys
-        after each query.
-
-    Notes
-    -----
-    Lane zero commits the row state. The caller places a barrier before other
-    threads read `row_scale` or the probabilities.
-    """
-    per_lane = -(-columns // lanes)
-    partial = columns % lanes != 0
-
-    def column(j: int) -> str:
-        return "lane" if j == 0 else f"(lane + {j * lanes})"
-
-    with cursor.block(f"for (uint row = sg; row < {rows}; row += {simdgroups})"):
-        cursor.emit(f"float s[{per_lane}];")
-        cursor.emit("float lane_max = -INFINITY;")
-        for j in range(per_lane):
-            scaled = f"({scores.at(f'row * {columns} + {column(j)}')} * {scale})"
-            guards = []
-            if partial:
-                guards.append(f"{column(j)} < {columns}")
-            if causal_offsets is not None:
-                guards.append(f"({causal_offsets[0]} + {column(j)}) <= ({causal_offsets[1]} + row)")
-            if guards:
-                cursor.emit(f"s[{j}] = ({' && '.join(guards)}) ? {scaled} : -INFINITY;")
-            else:
-                cursor.emit(f"s[{j}] = {scaled};")
-            cursor.emit(f"lane_max = max(lane_max, s[{j}]);")
-        cursor.emit("const float block_max = simd_max(lane_max);")
-        cursor.emit(f"const float old_max = {row_max.at('row')};")
-        cursor.emit(f"const float old_sum = {row_sum.at('row')};")
-        cursor.emit("const float new_max = max(old_max, block_max);")
-        cursor.emit(f"const float old_scale = {_old_scale('old_max', 'new_max', 'old_sum')};")
-        cursor.emit("float lane_sum = 0.0f;")
-        for j in range(per_lane):
-            store = f"{scores.at(f'row * {columns} + {column(j)}')} = s[{j}];"
-            cursor.emit(f"s[{j}] = exp((s[{j}] - new_max));")
-            if partial:
-                with cursor.block(f"if ({column(j)} < {columns})"):
-                    cursor.emit(store)
-            else:
-                cursor.emit(store)
-            cursor.emit(f"lane_sum = (lane_sum + s[{j}]);")
-        cursor.emit("const float block_sum = simd_sum(lane_sum);")
-        with cursor.block("if (lane == 0)"):
-            cursor.emit(f"{row_sum.at('row')} = ((old_scale * old_sum) + block_sum);")
-            cursor.emit(f"{row_max.at('row')} = new_max;")
-            cursor.emit(f"{row_scale.at('row')} = old_scale;")
 
 
 def emit_online_softmax_fragments(

@@ -10,7 +10,7 @@ from jax.experimental import pallas as pl
 from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
 
 from palladium.device import device_limits
-from palladium.emit.core import Cursor, CVal, literal
+from palladium.emit.core import Cursor, literal
 from palladium.errors import EmitError
 from palladium.trace import KernelSpec
 
@@ -22,15 +22,11 @@ from ._shared import (
     _kernel_source,
     _producers,
     _shape,
-    _tensor,
     _TensorOpsMatmul,
     _unsqueezed,
 )
 from .simdgroup import _MMA, emit_fragment_coordinates
-from .softmax import (
-    emit_online_softmax_fragments,
-    emit_online_softmax_simd,
-)
+from .softmax import emit_online_softmax_fragments
 
 _BUILTINS = (
     "uint3 group [[threadgroup_position_in_grid]]",
@@ -59,14 +55,10 @@ class _AttentionPlan:
     tile_k: int
     causal: bool
     scale: str  # the constant the scores are scaled by, as MSL
-    score_op: _TensorOpsMatmul
-    value_op: _TensorOpsMatmul
     logsumexp: bool  # a second output stores each row's max + log(sum)
 
 
-def lower_attention(
-    spec: KernelSpec, kernel_name: str | None = None, *, prefer_simdgroup: bool = False
-) -> tuple[str, int]:
+def lower_attention(spec: KernelSpec, kernel_name: str | None = None) -> tuple[str, int]:
     """Recognize a tiled online-softmax scan and emit cooperative attention.
 
     Parameters
@@ -76,10 +68,6 @@ def lower_attention(
     kernel_name : str or None, optional
         MSL function name override; None uses ``spec.name``. The name must be a valid
         MSL identifier.
-    prefer_simdgroup : bool, optional
-        Compute both products with `simdgroup_matrix` and keep the softmax in
-        registers when the tiles allow it (query tiles a multiple of 32, and staged
-        K and V tiles within threadgroup memory); otherwise use `matmul2d`.
 
     Returns
     -------
@@ -98,11 +86,12 @@ def lower_attention(
     -----
     Requires rank-4 float32 Q/K/V, a standard 3D grid, one forward scan, and one non-aliased
     output, optionally followed by a (batch, heads, query length) output of each row's
-    `running_max + log(running_sum)`, which only the `simdgroup_matrix` schedule stores.
-    Tiles and head dimensions must be multiples of 16, or of 8 for the `simdgroup_matrix`
-    schedule, and lengths must tile evenly. Noncausal query and key lengths may differ;
-    causal lengths must match. Every equation of the kernel must belong to the
-    online-softmax algorithm (`softmax.py`); see `_analyze_attention`.
+    `running_max + log(running_sum)`. Both products use `simdgroup_matrix` and the softmax
+    stays in registers. Query tiles must be a multiple of 32 rows, key tiles and head
+    dimensions multiples of 8, the staged K and V tiles must fit threadgroup memory, and
+    lengths must tile evenly. Noncausal query and key lengths may differ; causal lengths
+    must match. Every equation of the kernel must belong to the online-softmax algorithm
+    (`softmax.py`); see `_analyze_attention`.
     """
     scans = [eqn for eqn in spec.jaxpr.eqns if eqn.primitive.name == "scan"]
     if len(scans) != 1:
@@ -115,20 +104,17 @@ def lower_attention(
         raise EmitError("tensorops attention scan has no jaxpr body")
     plan = _analyze_attention(spec, scan, body)
     staged_bytes = 2 * plan.tile_k * (plan.dim + _PAD) * 4
-    if (
-        prefer_simdgroup
-        and plan.tile_q % (8 * SIMDGROUPS) == 0
-        and staged_bytes <= device_limits().get("max_threadgroup_memory_length", 32768)
-    ):
-        return _emit_simdgroup(plan, spec, kernel_name)
-    if plan.tile_q % 16 or plan.tile_k % 16 or plan.dim % 16:
+    limit = device_limits().get("max_threadgroup_memory_length", 32768)
+    if plan.tile_q % (8 * SIMDGROUPS) or staged_bytes > limit:
         raise EmitError(
-            "matmul2d attention tile and head dimensions must be multiples of 16; "
-            'dot_general="simdgroup" takes multiples of 8 with query tiles of 32 rows'
+            f"attention needs query tiles of a multiple of {8 * SIMDGROUPS} rows and K and V "
+            f"tiles within {limit} bytes of threadgroup memory, got {plan.tile_q} rows and "
+            f"{staged_bytes} bytes"
         )
-    return _emit(plan, spec, kernel_name)
+    return _emit_simdgroup(plan, spec, kernel_name)
 
 
+@dataclasses.dataclass
 class _Dataflow:
     """Producers of one jaxpr, and which equations the recognizer has matched.
 
@@ -513,7 +499,8 @@ def _analyze_attention(spec: KernelSpec, scan: JaxprEqn, body: Jaxpr) -> _Attent
             f"tensorops attention kernel has operations outside online-softmax attention: {names}"
         )
 
-    producers = flow.producers
+    for dot in (score_dot, value_dot):  # raises unless a row-major matrix contraction
+        _TensorOpsMatmul.from_eqn(dot, flow.producers, name="dot", accumulate=False)
     return _AttentionPlan(
         query_length=query_length,
         key_length=key_length,
@@ -523,8 +510,6 @@ def _analyze_attention(spec: KernelSpec, scan: JaxprEqn, body: Jaxpr) -> _Attent
         tile_k=tile_k,
         causal=mask is not None,
         scale=literal(scale_literal).expr,
-        score_op=_TensorOpsMatmul.from_eqn(score_dot, producers, name="score_op", accumulate=False),
-        value_op=_TensorOpsMatmul.from_eqn(value_dot, producers, name="value_op", accumulate=True),
         logsumexp=logsumexp,
     )
 
@@ -616,124 +601,6 @@ def _match_causal_positions(
         or not any(isinstance(a, Literal) and int(a.val) == tile_q for a in scaled.invars)
     ):
         raise EmitError("tensorops causal query positions must use the query-tile grid axis")
-
-
-def _emit(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | None):
-    """Emit attention with `matmul2d` products: scores in threadgroup memory, row
-    state shared out across SIMD groups, and the weighted values in the value
-    product's cooperative tensor."""
-    query_length, key_length = plan.query_length, plan.key_length
-    heads, dim = plan.heads, plan.dim
-    tile_q, tile_k, causal = plan.tile_q, plan.tile_k, plan.causal
-    score_op, value_op = plan.score_op, plan.value_op
-    if plan.logsumexp:
-        raise EmitError(
-            'the attention logsumexp output needs dot_general="simdgroup" or "auto" on '
-            "Apple GPU families 7-9, with query tiles of 32 rows"
-        )
-    name = kernel_name or spec.name
-    lanes = SIMD_WIDTH
-    if tile_q % SIMDGROUPS:
-        raise EmitError(f"attention query tiles must be a multiple of {SIMDGROUPS} rows")
-    cursor = Cursor()
-    cursor.emit(f"constexpr int BQ = {tile_q};")
-    cursor.emit(f"constexpr int BK = {tile_k};")
-    cursor.emit(f"constexpr int D = {dim};")
-    cursor.emit(
-        "const uint THREADS = threads_per_group.x * threads_per_group.y * threads_per_group.z;"
-    )
-    cursor.emit("const uint batch = group.x;")
-    cursor.emit("const uint head = group.y;")
-    cursor.emit("const uint q_start = group.z * BQ;")
-    cursor.emit(f"const uint q_base = (batch * {query_length} * {heads} + head) * D;")
-    cursor.emit(f"const uint kv_base = (batch * {key_length} * {heads} + head) * D;")
-
-    scores = cursor.allocate("float", (tile_q, tile_k), name="scores", space="threadgroup")
-    row_max = cursor.allocate("float", (tile_q,), name="row_max", space="threadgroup")
-    row_sum = cursor.allocate("float", (tile_q,), name="row_sum", space="threadgroup")
-    row_scale = cursor.allocate("float", (tile_q,), name="row_scale", space="threadgroup")
-    out_tile = CVal(
-        f"(output + q_base + q_start * {heads * dim})",
-        (tile_q * heads * dim,),
-        "float",
-        space="device",
-    )
-
-    with cursor.strided_loop("tid", "BQ", "THREADS", name="row"):
-        cursor.emit(f"{row_max.at('row')} = -INFINITY;")
-        cursor.emit(f"{row_sum.at('row')} = 0.0f;")
-    score_op.emit_declaration(cursor)
-    value_op.emit_declaration(cursor)
-    # Q is read from device on every key step: staging it in threadgroup
-    # memory costs more occupancy than the reads cost bandwidth.
-    stride = heads * dim
-
-    def rows(name: str, pointer: str, count: str) -> str:
-        """A tensor of `count` rows of D features of one head, from `pointer`."""
-        return _tensor(cursor, name, "device float", pointer, ("D", count), (1, stride))
-
-    q_tile = rows("q_tile", f"query + q_base + q_start * {stride}", "BQ")
-    score_tile = _tensor(
-        cursor, "score_tile", "threadgroup float", scores.expr, ("BK", "BQ"), (1, "BK")
-    )
-    # A view at the head base fixes the value operand's type for the
-    # destination; each key step builds its own view at k_start.
-    value_view = rows("value_view", "value + kv_base", "BK")
-    # The accumulator is the value matmul's cooperative tensor, held in
-    # per-thread registers for the whole key loop. MPP reports each element's
-    # coordinate as (column, row).
-    acc = value_op.emit_cooperative_destination(
-        cursor, score_tile, value_view, name="acc", element_type="float"
-    )
-    with cursor.loop(f"{acc}.get_capacity()", "_i") as i:
-        cursor.emit(f"{acc}[{i}] = 0.0f;")
-    cursor.barrier()
-
-    key_loop_stop = "(((q_start + BQ + BK - 1) / BK) * BK)" if causal else str(key_length)
-    with cursor.strided_loop("0", key_loop_stop, "BK", name="k_start"):
-        k_tile = rows("k_tile", f"key + kv_base + k_start * {stride}", "BK")
-        cursor.emit(f"{score_op.name}.run({q_tile}, {k_tile}, {score_tile});")
-        cursor.barrier()
-
-        emit_online_softmax_simd(
-            cursor,
-            scores,
-            row_max,
-            row_sum,
-            row_scale,
-            plan.scale,
-            rows=tile_q,
-            columns=tile_k,
-            lanes=lanes,
-            simdgroups=SIMDGROUPS,
-            causal_offsets=("k_start", "q_start") if causal else None,
-        )
-        cursor.barrier()
-
-        with cursor.loop(f"{acc}.get_capacity()", "_i") as i:
-            cursor.emit(f"const int acc_row = {acc}.get_multidimensional_index({i})[1];")
-            cursor.emit(f"{acc}[{i}] = ({row_scale.at('acc_row')} * {acc}[{i}]);")
-        value_tile = rows("value_tile", f"value + kv_base + k_start * {stride}", "BK")
-        cursor.emit(f"{value_op.name}.run({score_tile}, {value_tile}, {acc});")
-        cursor.barrier()
-
-    # Small tiles leave some slots unowned; they report another lane's
-    # coordinates, so storing them would overwrite that lane's output. The
-    # constant first test folds the guard away when slots cover the tile.
-    fully_owned = f"{acc}.get_capacity() * {SIMDGROUPS * lanes} == {tile_q * dim}"
-    with (
-        cursor.loop(f"{acc}.get_capacity()", "_i") as i,
-        cursor.block(f"if ({fully_owned} || {acc}.is_valid_element({i}))"),
-    ):
-        cursor.emit(f"const auto acc_index = {acc}.get_multidimensional_index({i});")
-        cursor.emit("const int row = acc_index[1];")
-        cursor.emit("const int column = acc_index[0];")
-        normalized = f"({acc}[{i}] / {row_sum.at('row')})"
-        cursor.emit(f"{out_tile.at(f'row * {heads * dim} + column')} = {normalized};")
-
-    params = (*_BUFFERS, *_BUILTINS, "uint3 threads_per_group [[threads_per_threadgroup]]")
-    source = _kernel_source(name, params, cursor)
-    return source, cursor.threadgroup_bytes
 
 
 def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | None):

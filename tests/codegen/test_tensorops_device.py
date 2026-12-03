@@ -181,7 +181,7 @@ def test_matmul_epilogue(rng, dtype, tol, kernel, path):
 
 
 @pytest.mark.parametrize("causal", [False, True])
-@pytest.mark.parametrize("head_dim, tile_q, tile_k", [(16, 16, 16), (16, 16, 128), (32, 32, 32)])
+@pytest.mark.parametrize("head_dim, tile_q, tile_k", [(16, 32, 16), (16, 32, 128), (32, 32, 32)])
 def test_attention(rng, head_dim, tile_q, tile_k, causal):
     """Compare causal and noncausal cooperative attention with NumPy across small tiles and head
     dimensions."""
@@ -224,19 +224,17 @@ def test_attention_propagates_nonfinite_inputs(rng, operand, value, dot_general)
 
 
 _SIMDGROUP_ATTENTION = [
-    (64, 64, 16, 256, True),
-    (16, 32, 16, 256, True),
-    (48, 32, 64, 256, True),
-    (64, 128, 32, 256, True),  # four fragment rows per SIMD group
-    (56, 32, 8, 256, True),  # SAM2's head width and 8-key tiles: no padding
-    (64, 64, 16, 128, True),  # cross attention with fewer keys (noncausal only)
-    (32, 32, 128, 256, False),  # K and V tiles too large to stage: matmul2d
-    (64, 16, 16, 256, False),  # query tiles below 32 rows: matmul2d
+    (64, 64, 16, 256),
+    (16, 32, 16, 256),
+    (48, 32, 64, 256),
+    (64, 128, 32, 256),  # four fragment rows per SIMD group
+    (56, 32, 8, 256),  # SAM2's head width and 8-key tiles: no padding
+    (64, 64, 16, 128),  # cross attention with fewer keys (noncausal only)
 ]
 
 
 @pytest.mark.parametrize(
-    "head_dim, tile_q, tile_k, key_length, simdgroup, causal",
+    "head_dim, tile_q, tile_k, key_length, causal",
     [
         (*case, causal)
         for case in _SIMDGROUP_ATTENTION
@@ -244,11 +242,9 @@ _SIMDGROUP_ATTENTION = [
         if not causal or case[3] == 256
     ],
 )
-def test_attention_with_simdgroup_matrix(
-    rng, head_dim, tile_q, tile_k, key_length, simdgroup, causal
-):
+def test_attention_with_simdgroup_matrix(rng, head_dim, tile_q, tile_k, key_length, causal):
     """Compare attention under `dot_general="simdgroup"` with NumPy over two batches
-    and three heads, and check which schedule the tiles select."""
+    and three heads."""
     shape = (2, 256, 3, head_dim)
     kv_shape = (2, key_length, 3, head_dim)
     tiles = {"tile_q": tile_q, "tile_k": tile_k, "causal": causal, "key_length": key_length}
@@ -256,7 +252,7 @@ def test_attention_with_simdgroup_matrix(
         jax.ShapeDtypeStruct(kv_shape, jnp.float32),
     ) * 2
     spec = palladium.trace(attention_call(shape, **tiles), *avals)
-    assert ("simdgroup_mma" in palladium.emit_msl(spec, dot_general="simdgroup")) == simdgroup
+    assert "simdgroup_mma" in palladium.emit_msl(spec, dot_general="simdgroup")
     call = attention_call(
         shape,
         **tiles,

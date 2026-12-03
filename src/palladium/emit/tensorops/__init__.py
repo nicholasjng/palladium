@@ -33,8 +33,8 @@ def compile_kernel(
         MSL function name override; None uses ``spec.name``. The name must be a valid
         MSL identifier.
     prefer_simdgroup : bool, optional
-        Lower supported matmuls and attention with `simdgroup_matrix` instead of
-        `matmul2d`.
+        Lower supported matmuls with `simdgroup_matrix` instead of `matmul2d`.
+        Attention always uses `simdgroup_matrix`.
 
     Returns
     -------
@@ -55,5 +55,5 @@ def compile_kernel(
     matmul recognizer.
     """
     if _contains(spec.jaxpr, "scan"):
-        return lower_attention(spec, kernel_name, prefer_simdgroup=prefer_simdgroup)
+        return lower_attention(spec, kernel_name)
     return lower_matmul(spec, kernel_name, prefer_simdgroup=prefer_simdgroup)
