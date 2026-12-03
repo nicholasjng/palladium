@@ -165,13 +165,13 @@ def loop_body(loop: While, in_place: dict[int, Op]) -> Program:
 
     Every changing carry gets an output slot of its own, even swaps and
     constants, so two banks of outputs are safe for permutations with any
-    cycle length. Only invariants, in-place carries and induction variables
-    alias a parameter. A carry computed by launches of its own already has
-    such a slot and needs no copy into another.
+    cycle length. Only invariants and in-place carries alias a parameter. A
+    carry computed by launches of its own already has such a slot and needs
+    no copy into another.
     """
     results: list[Node] = []
     for k, result in enumerate(loop.results):
-        if result is loop.parameters[k] or k in loop.inductions or k in in_place:
+        if result is loop.parameters[k] or k in in_place:
             results.append(loop.parameters[k])
         elif owns_slot(result) and (loop.trips is not None or result not in results):
             results.append(result)
@@ -183,30 +183,14 @@ def loop_body(loop: While, in_place: dict[int, Op]) -> Program:
     return compile_graph(loop.parameters, results, updates, loop.effects)
 
 
-def induction_values(start: int, step: int, steps: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    """An induction variable after each of `steps` iterations.
-
-    Computed in int64 and narrowed, which wraps like the kernels' integer
-    arithmetic would.
-    """
-    return (start + step * steps.astype(np.int64)).astype(dtype)
-
-
-def rebound(launch: Step, bindings: dict[int, int], offsets: dict[int, int]) -> Step:
+def rebound(launch: Step, bindings: dict[int, int]) -> Step:
     """A loop body's step for one iteration: its slots as `bindings` map
-    them, and the slots in `offsets` read at that byte offset. Branches skip
-    relative to themselves, so they hold wherever the body is replayed."""
+    them. Branches skip relative to themselves, so they hold wherever the
+    body is replayed."""
     if isinstance(launch, Branch):
         slot = None if launch.slot is None else bindings[launch.slot]
         return dataclasses.replace(launch, slot=slot)
-    return dataclasses.replace(
-        launch,
-        slots=tuple(bindings[s] for s in launch.slots),
-        offsets=tuple(
-            (launch.offsets[j] if launch.offsets else 0) + offsets.get(s, 0)
-            for j, s in enumerate(launch.slots)
-        ),
-    )
+    return dataclasses.replace(launch, slots=tuple(bindings[s] for s in launch.slots))
 
 
 def compile_graph(
@@ -536,13 +520,10 @@ class Scheduler:
         if not loop.trips:
             self.loop_slots[loop] = [self.materialize(n) for n in loop.inputs[:count]]
             return self.loop_slots[loop]
-        inductions = loop.inductions
         in_place = in_place_carries(loop)
         current = []
         for k, node in enumerate(loop.inputs):
-            if k in inductions:
-                current.append(-1)  # bound per iteration below
-            elif k in in_place:
+            if k in in_place:
                 # One buffer per execution, initialized once, updated in place.
                 current.append(self.materialize(copy_of(node)))
             else:
@@ -554,23 +535,10 @@ class Scheduler:
             )
         fixed, banks = self.adopt(body)
 
-        # Induction values are known: iteration k binds element k of one
-        # constant array per variable instead of computing it with a kernel.
-        def induction(k: int, steps: np.ndarray) -> int:
-            array = induction_values(*inductions[k], steps, loop.parameters[k].dtype)
-            self.slots.append(Slot("constant", array.dtype, array.shape, array.tobytes()))
-            return len(self.slots) - 1
-
-        arrays = {k: induction(k, np.arange(loop.trips)) for k in inductions}
         for iteration in range(loop.trips):
-            for k, array in arrays.items():
-                current[k] = array
             bindings = fixed | dict(enumerate(current)) | banks[iteration % 2]
-            offsets = {k: iteration * loop.parameters[k].dtype.itemsize for k in arrays}
-            self.launches.extend(rebound(item, bindings, offsets) for item in body.steps)
+            self.launches.extend(rebound(item, bindings) for item in body.steps)
             current = [bindings[s] for s in body.outputs] + current[count:]
-        for k in inductions:
-            current[k] = induction(k, np.array(loop.trips))
         self.loop_slots[loop] = current[:count]
         return self.loop_slots[loop]
 
@@ -597,7 +565,7 @@ class Scheduler:
 
         def steps(program: Program, extra: dict[int, int], carries: dict[int, int]) -> list[Step]:
             bindings = extra | home | carries
-            return [rebound(step, bindings, {}) for step in program.steps]
+            return [rebound(step, bindings) for step in program.steps]
 
         def flag(carries: dict[int, int]) -> int:
             return (condition_slots | home | carries)[condition.outputs[0]]
