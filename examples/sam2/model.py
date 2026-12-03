@@ -33,6 +33,9 @@ __all__ = [
     "Sam2Config",
     "block_specs",
     "config_from_weights",
+    "embed_mask_prompt",
+    "encode_image",
+    "encode_points",
     "forward",
     "init_lora",
     "init_params",
@@ -322,9 +325,16 @@ def _multiscale_attention(p, spec: BlockSpec, x, lora):
     heads = spec.num_heads
     qkv = _lora_qkv(p["qkv"], lora, x).reshape(b, h * w, 3, heads, -1)
     q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-    # The kernels take whole query tiles and head widths in SIMD fragments.
-    if spec.fused and (h * w) % 64 == 0 and q.shape[-1] % 16 == 0:
-        out = _fused_attention(q.shape)(q, k, v)
+    # The kernels take whole query tiles, and heads 16 columns at a time: a
+    # threadgroup is two SIMD groups wide. Zero columns change neither the
+    # products nor the other outputs, so a head such as base+'s 56 is padded;
+    # the kernels scale the scores by the padded width, which q makes up for.
+    if spec.fused and (h * w) % 64 == 0:
+        width = q.shape[-1]
+        padded = width + -width % 16
+        pad = [(0, 0)] * 3 + [(0, padded - width)]
+        q, k, v = (jnp.pad(x, pad) for x in (q * (padded / width) ** 0.5, k, v))
+        out = _fused_attention(q.shape)(q, k, v)[..., :width]
         return _linear(p["proj"], out.reshape(b, h, w, -1))
     if spec.q_pool:
         q = _max_pool_2x2(q.reshape(b, h, w, -1))
@@ -451,6 +461,39 @@ def encode_boxes(p, config: Sam2Config, boxes):
     return jnp.concatenate([pe, pad], axis=1)
 
 
+def encode_points(p, config: Sam2Config, coords, labels):
+    """Points (B, N, 2) XY in input pixels with labels (B, N) -> sparse prompt
+    tokens (B, N + 1, C), the padding point last. Labels are the prompt
+    encoder's: 0 negative click, 1 positive click, 2 and 3 the corners of a
+    box, -1 not a point."""
+    b = coords.shape[0]
+    pe = _pe_encoding(p["gaussian"], (coords + 0.5) * (1.0 / config.image_size))
+    labels = labels[..., None]
+    pe = jnp.where(labels == -1, p["not_a_point_embed"], pe)
+    for i in range(4):
+        pe = pe + jnp.where(labels == i, p["point_embeddings"][i], 0.0)
+    pad = jnp.broadcast_to(p["not_a_point_embed"], (b, 1, pe.shape[-1]))
+    return jnp.concatenate([pe, pad], axis=1)
+
+
+def _conv_2x2(p, x):
+    """Conv2d(kernel 2, stride 2) on (B, H, W, C): the taps do not overlap, so
+    every 2x2 input block is one matmul row. ``weight`` is torch's
+    (C_out, C_in, 2, 2)."""
+    b, h, w, c = x.shape
+    blocks = x.reshape(b, h // 2, 2, w // 2, 2, c)
+    return jnp.einsum("bhywxi,oiyx->bhwo", blocks, p["weight"]) + p["bias"]
+
+
+def embed_mask_prompt(p, masks):
+    """Mask logits (B, 4h, 4w) -> dense prompt embedding (B, h, w, C), the
+    prompt encoder's ``mask_downscaling``."""
+    d = p["mask_downscaling"]
+    x = _gelu(_layer_norm(d["ln1"], _conv_2x2(d["conv1"], masks[..., None]), 1e-6))
+    x = _gelu(_layer_norm(d["ln2"], _conv_2x2(d["conv2"], x), 1e-6))
+    return _linear(d["conv3"], x)
+
+
 # --------------------------------------------------------------------------
 # Mask decoder
 # --------------------------------------------------------------------------
@@ -489,11 +532,14 @@ def _two_way_block(p, heads: int, queries, keys, query_pe, key_pe, skip_first_la
     return queries, keys
 
 
-def mask_decoder(p, config: Sam2Config, image_embed, image_pe, sparse, dense, high_res):
+def mask_decoder(
+    p, config: Sam2Config, image_embed, image_pe, sparse, dense, high_res, object_score=False
+):
     """Single-mask (token 0) logits (B, 1, 4h, 4w) for an (B, h, w, C) image
     embedding; the training-mode output of the MLX decoder for
-    ``multimask_output=False``. The IoU and object-score heads and the other
-    three hypernetwork MLPs do not reach this output and are not evaluated."""
+    ``multimask_output=False``. The IoU head and the other three hypernetwork
+    MLPs do not reach this output and are not evaluated. With
+    ``object_score`` the result is ``(masks, object score logits (B, 1))``."""
     heads = config.decoder_heads
     output_tokens = jnp.concatenate([p["obj_score_token"], p["iou_token"], p["mask_tokens"]])
     b = sparse.shape[0]
@@ -531,12 +577,32 @@ def mask_decoder(p, config: Sam2Config, image_embed, image_pe, sparse, dense, hi
 
     _, hh, ww, cc = x.shape
     masks = jnp.matmul(x.reshape(b, hh * ww, cc), hyper[:, :, None])
-    return masks.reshape(b, 1, hh, ww)
+    masks = masks.reshape(b, 1, hh, ww)
+    if not object_score:
+        return masks
+    score = queries[:, 0]
+    layers = p["obj_score_head"]
+    for i, layer in enumerate(layers):
+        score = _linear(layer, score)
+        if i < len(layers) - 1:
+            score = jnp.maximum(score, 0.0)
+    return masks, score
 
 
 # --------------------------------------------------------------------------
 # Full forward
 # --------------------------------------------------------------------------
+
+
+def encode_image(params, config: Sam2Config, images, lora=None):
+    """Images (B, S, S, 3) -> the image embedding (B, S/16, S/16, C) the mask
+    decoder attends over and its two high-resolution feature maps (S/4, S/8)."""
+    if images.shape[1:] != (config.image_size, config.image_size, 3):
+        raise ValueError(f"expected images (B, {config.image_size}, {config.image_size}, 3)")
+    feats = fpn_neck(params["neck"], hiera_trunk(params["trunk"], config, images, lora))
+    dec = params["mask_decoder"]
+    high_res = (_linear(dec["conv_s0"], feats[0]), _linear(dec["conv_s1"], feats[1]))
+    return feats[2] + params["no_mem_embed"], high_res
 
 
 def forward(params, config: Sam2Config, images, boxes, lora=None, return_intermediates=False):
@@ -610,8 +676,7 @@ def load_params(weights, config: Sam2Config):
     weights are re-laid out once here: the patch embedding to HWIO, the 1x1
     convolutions to (C_out, C_in) matrices; the transposed convolutions keep
     torch's (C_in, C_out, 2, 2). Weights that the training forward never
-    reads (mask-prompt branch, IoU and object-score heads, hypernetwork MLPs
-    1-3) are left out.
+    reads (IoU head, hypernetwork MLPs 1-3, memory modules) are left out.
     """
 
     def arr(name):
@@ -659,6 +724,13 @@ def load_params(weights, config: Sam2Config):
         ),
         "not_a_point_embed": arr(f"{pp}.not_a_point_embed.weight")[0],
         "no_mask_embed": arr(f"{pp}.no_mask_embed.weight")[0],
+        "mask_downscaling": {
+            "conv1": wb(f"{pp}.mask_downscaling.0"),
+            "ln1": wb(f"{pp}.mask_downscaling.1"),
+            "conv2": wb(f"{pp}.mask_downscaling.3"),
+            "ln2": wb(f"{pp}.mask_downscaling.4"),
+            "conv3": conv1x1(f"{pp}.mask_downscaling.6"),
+        },
     }
 
     dp = "sam_mask_decoder"
@@ -694,6 +766,7 @@ def load_params(weights, config: Sam2Config):
         "conv_s0": conv1x1(f"{dp}.conv_s0"),
         "conv_s1": conv1x1(f"{dp}.conv_s1"),
         "hypernetwork_mlp0": [wb(f"{dp}.output_hypernetworks_mlps.0.layers.{i}") for i in range(3)],
+        "obj_score_head": [wb(f"{dp}.pred_obj_score_head.layers.{i}") for i in range(3)],
     }
     return {
         "no_mem_embed": arr("no_mem_embed").reshape(-1),
@@ -781,6 +854,7 @@ def init_params(config: Sam2Config, seed: int = 0):
         "conv_s0": linear(d, d // 8),
         "conv_s1": linear(d, d // 4),
         "hypernetwork_mlp0": [linear(d, d), linear(d, d), linear(d, d // 8)],
+        "obj_score_head": [linear(d, d), linear(d, d), linear(d, 1)],
     }
     return {
         "no_mem_embed": normal(d),
@@ -791,6 +865,13 @@ def init_params(config: Sam2Config, seed: int = 0):
             "point_embeddings": normal(4, d, std=1.0),
             "not_a_point_embed": normal(d, std=1.0),
             "no_mask_embed": normal(d, std=1.0),
+            "mask_downscaling": {
+                "conv1": {"weight": normal(4, 1, 2, 2, std=0.5), "bias": normal(4)},
+                "ln1": norm(4),
+                "conv2": {"weight": normal(16, 4, 2, 2, std=0.25), "bias": normal(16)},
+                "ln2": norm(16),
+                "conv3": linear(16, d),
+            },
         },
         "mask_decoder": decoder,
     }

@@ -9,6 +9,7 @@ output, plus LoRA on the trunk's qkv projections and an AdamW training step.
 | --- | --- | --- |
 | `model.py` | palladium | `forward(params, config, images, boxes, lora=None)`, `load_params`, `init_params`, `init_lora` |
 | `train.py` | palladium | `dice_ce_loss`, `adamw_init` / `adamw_update`, `make_train_step` |
+| `streuobst.py` | palladium | the production fine-tuning step of qgis-segment: `make_production_step`, `production_loss`, `sample_click` |
 | `convert.py` | qgis-segment | checkpoint `.pt` to flat `.npz` |
 | `mlx_reference.py` | qgis-segment | fixed inputs and MLX reference outputs to `.npz` |
 | `parity.py` | palladium | compares the JAX port against the reference `.npz` |
@@ -83,3 +84,37 @@ weights. `notes/metal-compute-stack.md` records the measurements.
 runs the global attention blocks on the flash-attention kernels of `examples/flash_attention.py`
 instead of writing the score matrix out. It needs the `metal` platform and `examples/` on the
 path, and is off by default so the port stays plain JAX elsewhere.
+
+## The production step
+
+`streuobst.py` is the fine-tuning recipe of qgis-segment's
+`config/sam2_training/streuobst_sam2_bplus.yaml`, which Meta's trainer runs there: the image
+encoder trains through two decoder passes (the full-tile box, then a correction click sampled on
+the device from the first prediction's error, with the first logits as the mask prompt), masks
+gated on the object score, cross-entropy, dice and object-score terms with the recipe's weights,
+and AdamW with layer-wise learning-rate decay, a cosine schedule and gradient clipping. Mixed
+precision and augmentation are left out.
+
+```sh
+PYTHONPATH=examples JAX_PLATFORMS=metal,cpu uv run python examples/sam2/streuobst.py \
+    --model bplus --fused --steps 5
+```
+
+`--weights` takes a converted checkpoint instead of random weights of the named size, and
+`--tiles` an `.npz` of `images` and `masks` instead of synthetic ones.
+
+One step at 1024 px and batch 1 on an M2 with 16 GB, float32, on 2026-12-02 (random base+
+weights, the hiera-tiny checkpoint; peak is the process's memory footprint):
+
+| | hiera-tiny, 27.2M trained | base+, 69.1M trained |
+| --- | --- | --- |
+| `metal`, `--fused` | 0.98 to 1.09 s, 3.4 GB | 2.25 to 2.30 s, 6.7 GB |
+| `metal` | 1.13 to 1.17 s, 3.8 GB | 2.8 to 3.0 s, 9.7 GB |
+| jax-mps 0.11.1 (jax 0.11.2) | 0.85 to 0.96 s, 10.1 GB | 3.2 to 4.6 s, 13.1 GB, swapping |
+| torch 2.15 on MPS, `SAM2Train` | 1.63 to 1.70 s, 7.1 GB | 2.7 to 2.9 s, 11.5 GB |
+| the same with float16 autocast | 1.61 to 1.66 s, 6.1 GB | 2.4 to 2.65 s, 10.0 GB |
+
+The torch rows run the same config and loss on Meta's `SAM2Train` with a plain AdamW; it also
+encodes the frame into the memory bank, which a single tile never reads. Batch 2 of base+ takes
+5.15 s on `metal` with `--fused` (10.1 GB of intermediates); the recipe's batch of 4 does not
+fit 16 GB in float32 on any of the three.
