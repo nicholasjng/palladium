@@ -1912,7 +1912,7 @@ def test_wrong_values_of_the_upstream_suite_match_cpu():
 
 
 def test_complex_functions_and_linear_algebra_match_cpu():
-    """What the upstream suite found missing on complex numbers: expm1,
+    """What the upstream suite found missing on complex numbers: expm1, exp2,
     log1p, tanh, tan, sign, rsqrt, the logistic function, ranges and
     convolutions, and LAPACK on the host, whose arrays are complex64 there."""
     _check("""
@@ -1923,7 +1923,7 @@ def test_complex_functions_and_linear_algebra_match_cpu():
         c = lambda *s: (rng.normal(size=s) + 1j * rng.normal(size=s)).astype(np.complex64)
         edge = np.array([0, 1, -1, 1j, -1j, 50 + 1j, -50 - 2j], np.complex64)
         z = np.concatenate([c(40), c(8) * 1e-4, c(8) * 30, edge])
-        for fn in (jnp.expm1, jnp.log1p, jnp.tanh, jnp.sign):
+        for fn in (jnp.expm1, jnp.exp2, jnp.log1p, jnp.tanh, jnp.sign):
             assert_matches_cpu(fn, z, rtol=2e-5)
         for fn in (jnp.tan, lax.rsqrt, lax.logistic, jnp.arctan, jnp.cosh):
             assert_matches_cpu(fn, z[:48], rtol=2e-5)

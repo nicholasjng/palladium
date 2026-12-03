@@ -469,6 +469,7 @@ _FUNCTIONS = {
     "sqrt": _sqrt,
     "sine": _sine,
     "cosine": _cosine,
+    "exp2": lambda z: _exp(_scaled(z, math.log(2.0))),
     "exponential_minus_one": _expm1,
     "log_plus_one": _log1p,
     "tanh": _tanh,
