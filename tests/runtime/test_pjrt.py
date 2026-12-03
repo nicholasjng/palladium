@@ -369,7 +369,7 @@ def test_static_loops_match_cpu():
             (lambda x: lax.scan(lambda c, row: (c + row, c * 2), jnp.zeros(4), x,
                                reverse=True), x),
             (lambda x: lax.fori_loop(0, 4, lambda i, y: y + 1, x), np.zeros((0, 3), np.float32)),
-            # A carry also read besides its update must not be updated in place.
+            # A carry read besides its update.
             (lambda x: lax.fori_loop(1, 3, lambda i, t: lax.dynamic_update_slice(
                 t, lax.dynamic_slice(t, (i - 1, 0), (1, 4)) * 2 + 1, (i, 0)), x), x),
             # An inner trajectory is re-initialized on every outer iteration.
