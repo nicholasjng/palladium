@@ -331,13 +331,9 @@ would be regenerated in each branch, so there it is stored once by a
 one-thread-per-output kernel.
 
 **Guarded index maps.** `Kernel.choose` emits each branch's producer chain
-inside its guard. Each guarded branch is a scope of its own names: the
-coordinates its guard shifts and the temporaries it defines. A value whose
-coordinates use none of them is computed once before the branch chain. That
-is safe for `concatenate` and `dynamic_update_slice`, whose unshifted
-coordinates index their operands within bounds; `pad` shifts every
-coordinate, so its operand reads stay guarded, and `case` branches are never
-hoisted, so untaken branches stay unevaluated. Empty operands are never
+inside its guard. Each guarded branch is a scope of its own: a value is
+computed in the branch that reads it, once per branch, so untaken branches
+stay unevaluated and a value two siblings read is spelled in both. Empty operands are never
 read. Dynamic offsets are scalar buffer reads, clamped to the operand minus
 the slice or update size. A reshape names its flat index in a `uint`
 variable, so chains of reshapes and transposes do not repeat it in every
