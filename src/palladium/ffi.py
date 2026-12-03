@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import math
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -115,7 +114,6 @@ class FfiCallable:
         self._specialize = functools.lru_cache(maxsize=_CACHE_SIZE)(self._trace_and_emit)
         # lru_cache alone lets concurrent first calls each trace and emit.
         self._lock = threading.Lock()
-        self._pipelined = self._build_pipelined()
 
     def _spec_and_msl(self, args: Sequence[Any]) -> tuple[KernelSpec, str, dict[str, Any]]:
         """The spec, MSL and launch attributes for arguments of these shapes and
@@ -209,84 +207,25 @@ class FfiCallable:
         surface through the runtime.
         """
         _register()
-        return self._pipelined(*args)
-
-    def _build_pipelined(self):
-        """Under jax.vmap, one FFI call over the whole batch, looped by the
-        native handler; unvmapped calls dispatch once. jax.ffi's whole-batch
-        methods would dispatch the per-shape grid over batched buffers."""
-
-        @jax.custom_batching.custom_vmap
-        def pipelined(*args):
-            return self._ffi_dispatch(args, vmap_method=None)
-
-        @pipelined.def_vmap
-        def _pipelined_vmap_rule(axis_size, in_batched, *args):
-            # 'sequential', not None: this rule takes one vmap level, an
-            # enclosing one batches the ffi_call itself.
-            out = self._ffi_dispatch(
-                args,
-                vmap_method="sequential",
-                in_batched=in_batched,
-                axis_size=axis_size,
-            )
-            return out, jax.tree.map(lambda _: True, out)
-
-        return pipelined
-
-    def _ffi_dispatch(
-        self,
-        args: tuple[Any, ...],
-        *,
-        vmap_method: str | None,
-        in_batched: list[bool] | None = None,
-        axis_size: int | None = None,
-    ):
-        """Build and invoke the ffi_call. With `axis_size`/`in_batched`
-        (batched args carry the batch at axis 0, unbatched ones use stride
-        0), the native handler loops over the batch."""
-        batched = list(in_batched) if in_batched is not None else [False] * len(args)
-        unbatched = [
-            jax.ShapeDtypeStruct(a.shape[1:] if b else a.shape, a.dtype)
-            for a, b in zip(args, batched, strict=True)
+        spec, _, attributes = self._spec_and_msl(args)
+        structs = [
+            jax.ShapeDtypeStruct(tuple(info.array_shape), info.dtype) for info in spec.outputs
         ]
-        spec, _, attributes = self._spec_and_msl(unbatched)
-        if axis_size is not None:
-            # An aliased input shares its buffer with a batched output, so an
-            # unbatched one needs a copy per batch element.
-            operands = list(args)
-            for i, _ in spec.aliases:
-                if not batched[i]:
-                    operands[i] = jax.numpy.broadcast_to(args[i], (axis_size, *args[i].shape))
-                    batched[i] = True
-            args = tuple(operands)
-        in_strides = [
-            np.dtype(u.dtype).itemsize * math.prod(u.shape) if b else 0
-            for u, b in zip(unbatched, batched, strict=True)
-        ]
-        out_strides = [
-            np.dtype(info.dtype).itemsize * math.prod(info.array_shape) for info in spec.outputs
-        ]
-        lead = () if axis_size is None else (int(axis_size),)
-        out_structs = [
-            jax.ShapeDtypeStruct(lead + tuple(info.array_shape), info.dtype)
-            for info in spec.outputs
-        ]
-        result_shape_dtypes = out_structs[0] if len(out_structs) == 1 else out_structs
         outs = jax.ffi.ffi_call(
             _TARGET_NAME,
-            result_shape_dtypes=result_shape_dtypes,
-            vmap_method=vmap_method,
+            result_shape_dtypes=structs[0] if len(structs) == 1 else structs,
+            # Under jax.vmap, one dispatch per batch element.
+            vmap_method="sequential",
             # XLA may donate the input buffer for aliased pairs.
             input_output_aliases=dict(spec.aliases) or None,
         )(
             *args,
             **attributes,
-            batch_size=1 if axis_size is None else int(axis_size),
-            elem_strides=np.asarray(in_strides + out_strides, dtype=np.int64),
+            batch_size=1,
+            elem_strides=np.zeros(len(args) + len(structs), dtype=np.int64),
         )
         # ffi_call returns a list for several outputs; pallas_call a tuple.
-        return tuple(outs) if len(out_structs) > 1 else outs
+        return tuple(outs) if len(structs) > 1 else outs
 
 
 def launch_attributes(spec: KernelSpec, msl_source: str, params: CompilerParams) -> dict[str, Any]:
@@ -372,8 +311,8 @@ def metal_call(kernel: Callable, **pallas_kwargs) -> FfiCallable:
     Notes
     -----
     Tracing and compilation happen on first use, per input signature. Needs the
-    native FFI library and a Metal device, not the PJRT plugin. One ``vmap`` level
-    is one native call; outer levels run in sequence. There is no automatic
+    native FFI library and a Metal device, not the PJRT plugin. Under ``vmap``,
+    batch elements are dispatched in sequence. There is no automatic
     derivative. Math is FAST by default; pass ``MathMode.SAFE`` for strict NaN,
     signed-zero and compensated arithmetic.
     """

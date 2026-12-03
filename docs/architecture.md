@@ -109,10 +109,9 @@ The C++ handler uses the C API of palladium's Metal runtime
 3. Encode dispatches, commit the command buffer, and wait for completion.
 4. Flush outputs when the buffer-wrapping path requires it and release wrappers.
 
-One `vmap` level places per-element dispatches in a single native batch;
-unbatched operands have byte stride zero. Enclosing batch levels use sequential
-FFI batching. A batch still contains multiple GPU dispatches, so expressing
-independent work in the Pallas grid can avoid that overhead.
+`vmap` uses `jax.ffi`'s sequential batching: one FFI call and one GPU dispatch
+per batch element, so expressing independent work in the Pallas grid avoids
+that overhead.
 
 `call.interpret` is the same kernel executed through Pallas's interpreter.
 `call.explain` traces and emits without Metal compilation, and `debug_msl`

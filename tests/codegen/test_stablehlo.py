@@ -435,7 +435,7 @@ def test_aliased_dispatch_result_starts_as_a_copy_of_its_input():
     assert copy.slots == (0, output) and dispatch.slots == (0, output)
 
 
-def test_vmapped_dispatch_launches_once_per_batch_element_at_offsets():
+def test_vmapped_dispatch_launches_once_per_batch_element():
     from jax.experimental import pallas as pl
 
     import palladium
@@ -448,13 +448,10 @@ def test_vmapped_dispatch_launches_once_per_batch_element_at_offsets():
         out_specs=[spec, spec],
         out_shape=[jax.ShapeDtypeStruct((8,), jnp.float32)] * 2,
     )
-    # y is shared by the batch: stride 0.
+    # jax.ffi maps the call over the batch: a counted loop around one dispatch.
     program = _compile(jax.vmap(call, in_axes=(0, None)), (3, 8), (8,))
-    assert [launch.offsets for launch in program.launches] == [
-        (),
-        (32, 0, 32, 32),
-        (64, 0, 64, 64),
-    ]
+    kernels = [launch for launch in program.launches if launch.function == "palladium_kernel"]
+    assert [launch.grid for launch in kernels] == [(2, 1, 1)] * 3
 
 
 def test_unknown_custom_calls_are_unsupported():
