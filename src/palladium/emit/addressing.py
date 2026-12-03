@@ -78,7 +78,6 @@ def ref_view(env: Environment, ref: CVal, indexer: NDIndexer) -> CVal:
     terms: list[tuple[str, int]] = []
     kept: list[tuple[int, int]] = []
     steps: dict[int, int] = {}
-    align = ref.align
     for d, (idx, stride) in enumerate(zip(indexer.indices, strides, strict=True)):
         if isinstance(idx, pl.Slice):
             if idx.stride < 1:
@@ -94,10 +93,6 @@ def ref_view(env: Environment, ref: CVal, indexer: NDIndexer) -> CVal:
             expr = env.val(cast(Atom, idx)).expr
         if expr != "0":
             terms.append((expr, stride))
-            # A dynamic index contributes its stride as the provable
-            # multiple; a literal index contributes its exact offset.
-            lit = expr.lstrip("-").isdigit()
-            align = math.gcd(align, int(expr) * stride if lit else stride)
 
     # Squeezed trailing dimensions can make even full slices strided:
     # x[:, 1] is a column, not a contiguous span starting at x[0, 1].
@@ -116,7 +111,7 @@ def ref_view(env: Environment, ref: CVal, indexer: NDIndexer) -> CVal:
         address = flat if ref.index_map is None else ref.index_map.replace("$i", f"({flat})")
         valid = None if ref.valid is None else ref.valid.replace("$i", f"({flat})")
         return dataclasses.replace(
-            ref, shape=tuple(size for _, size in kept), index_map=address, valid=valid, align=1
+            ref, shape=tuple(size for _, size in kept), index_map=address, valid=valid
         )
     if not kept:
         return CVal(
@@ -133,5 +128,4 @@ def ref_view(env: Environment, ref: CVal, indexer: NDIndexer) -> CVal:
         ctype=ref.ctype,
         space=ref.space,
         readonly=ref.readonly,
-        align=align,
     )

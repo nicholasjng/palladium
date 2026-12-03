@@ -58,8 +58,6 @@ def _rule_squeeze(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     expected_shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
     if out_shape != expected_shape:
         raise EmitError(f"squeeze shape mismatch: got {out_shape}, expected {expected_shape}")
-    if src.transposed:
-        raise EmitError("squeeze of a lazily transposed value is unsupported")
     if out_shape:
         env.bind(eqn.outvars[0], dataclasses.replace(src, shape=out_shape))
         return
@@ -69,20 +67,8 @@ def _rule_squeeze(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 
 @rule("transpose")
 def _rule_transpose(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
-    """`jnp.transpose(x, perm)` -> a materialized, permuted copy.
-
-    A rank-2 transpose consumed only as `dot_general` rhs instead binds
-    a lazy `transposed` CVal over the untransposed storage, which the
-    dot reads unit-stride in the contraction index.
-    """
+    """`jnp.transpose(x, perm)` -> a materialized, permuted copy."""
     src = env.val(eqn.invars[0])
-    outvar = eqn.outvars[0]
-    if _transpose_is_dot_rhs_only(env, eqn) and not src.transposed:
-        env.bind(
-            outvar,
-            dataclasses.replace(src, shape=(src.shape[1], src.shape[0]), transposed=True),
-        )
-        return
     perm: tuple[int, ...] = eqn.params["permutation"]
     dst = declare(env, cursor, eqn.outvars[0])
     _emit_permuted_copy(cursor, src, dst, perm)
@@ -177,23 +163,3 @@ def _rule_broadcast_in_dim(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> N
         )
         dst_idx = flat_index(list(zip(idx_vars, dst_strides)))
         cursor.emit(f"{dst.at(dst_idx)} = {src.at(src_idx)};")
-
-
-def _transpose_is_dot_rhs_only(env: Environment, eqn: JaxprEqn) -> bool:
-    """Whether this rank-2 `(1, 0)` transpose is consumed only as a
-    dot_general rhs and never escapes, so it may lower to a lazy
-    `transposed` CVal."""
-    if tuple(eqn.params["permutation"]) != (1, 0):
-        return False
-    outvar = eqn.outvars[0]
-    uses = env.consumer_eqns(outvar)
-    return (
-        bool(uses)
-        and not env.escapes(outvar)
-        and all(
-            use.primitive.name == "dot_general"
-            and use.invars[1] is outvar
-            and use.invars[0] is not outvar
-            for use in uses
-        )
-    )

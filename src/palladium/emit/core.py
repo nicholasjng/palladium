@@ -113,13 +113,6 @@ class CVal:
     readonly : bool, optional
         Whether backing storage is immutable, default False. Only immutable device reads
         may safely alias a Ref snapshot.
-    transposed : bool, optional
-        Lazy rank-2 transpose, default False. The expression retains source storage
-        while shape records the logical transpose; only supported dot consumers may read
-        it.
-    align : int, optional
-        Provable element-offset multiple relative to a 16-byte-aligned base. Zero
-        denotes exact base alignment and is the gcd identity.
     index_map : str or None, optional
         Physical element-index template using $i for the logical flat index.
         Noncontiguous Ref reads must materialize it.
@@ -150,8 +143,6 @@ class CVal:
     ctype: str
     space: TLiteral["thread", "threadgroup", "device"] = "thread"
     readonly: bool = False
-    transposed: bool = False
-    align: int = 0
     index_map: str | None = None
     valid: str | None = None
     scalar_storage: bool = False
@@ -167,19 +158,14 @@ class CVal:
         """A view of slot `index` of stacked storage, each slot holding `shape`.
 
         Nothing is copied and no bounds check is emitted; the source must be
-        ranked storage that is not lazily transposed.
+        ranked storage.
         """
-        assert self.shape and not self.transposed, self
+        assert self.shape, self
         if self.scalar_storage:
             # One element in a scalar variable: its only slot is the variable.
             return dataclasses.replace(self, shape=shape)
         size = math.prod(shape)
-        return dataclasses.replace(
-            self,
-            expr=f"({self.expr} + {index} * {size})",
-            shape=shape,
-            align=math.gcd(self.align, size),
-        )
+        return dataclasses.replace(self, expr=f"({self.expr} + {index} * {size})", shape=shape)
 
     def at(self, index: str) -> str:
         """The element at flat index `index`, as a load or a store target.

@@ -59,8 +59,6 @@ def _rule_scan(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 
     const_vals = [env.val(v) for v in consts]
     xs_vals = [env.val(v) for v in xs]
-    if any(xs.transposed for xs in xs_vals):
-        raise EmitError("scanning a lazily transposed xs is unsupported")
 
     carries = _bind_carries(env, cursor, inits, eqn.outvars[:num_carry])
 
@@ -100,7 +98,6 @@ def _bind_carries(env: Environment, cursor: Cursor, inits, outvars) -> list[CVal
             and env.sole_consumer(invar) is not None
             and init.expr == init.storage  # the whole variable, not a view of it
             and init.space == "thread"
-            and not init.transposed
             and env.storage_users[init.storage] == 1
         ):
             # A thread-local variable that nothing but this loop reads, under
@@ -200,7 +197,6 @@ def store_target(env: Environment, outvar: Var, *, mapped: bool = False) -> CVal
         ref is None
         or ref.space != "device"
         or ref.readonly
-        or ref.transposed
         or ref.valid is not None
         or (ref.index_map is not None and not mapped)
     ):
