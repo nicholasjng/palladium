@@ -14,8 +14,7 @@ axes it varies over:
   each pass over the columns recomputes the lane values it needs from there.
 
 A reduction over the columns is one pass, finished with a SIMD-group
-reduction and, when a whole threadgroup shares the row, a combine through
-threadgroup memory. A store of a lane value is one more pass. A row softmax
+reduction and a combine of the SIMD groups through threadgroup memory. A store of a lane value is one more pass. A row softmax
 is therefore one read, three passes (max, sum of exp, store) and one write.
 
 Slices, pads and concatenations along the columns remap the column at which
@@ -24,8 +23,7 @@ a value is evaluated; shifted columns of a block are read from device memory
 across the row loop; everything that uses them runs after the loop and is
 stored to per-tile `(1, columns)` or `(1,)` outputs.
 
-Rows up to 256 columns go to one SIMD group each, four rows at a time; wider
-rows get the whole threadgroup, sized at about four columns per thread (as
+A row gets the whole threadgroup, sized at about four columns per thread (as
 MLX sizes its single-row kernels), up to 1024 threads.
 """
 
@@ -43,7 +41,6 @@ from palladium.emit.numeric import extremum, extremum_identity
 from palladium.emit.rules.elementwise import lowers_elementwise, scalar_expression
 from palladium.emit.tensorops._shared import (
     SIMD_WIDTH,
-    SIMDGROUPS,
     UNROLL,
     _index_map_is,
     _kernel_source,
@@ -52,7 +49,6 @@ from palladium.errors import EmitError
 from palladium.trace import BlockInfo, KernelSpec
 
 ROW, COLUMN = "row", "column"
-_NARROW_COLUMNS = 256  # at most this many columns: one SIMD group per row
 _COLUMNS_PER_THREAD = 4
 _MAX_THREADS = 1024
 _MAX_CACHED = 16  # per-thread block elements kept in registers
@@ -111,19 +107,10 @@ class _Value:
 
 @dataclasses.dataclass(frozen=True)
 class _Layout:
-    """How threads share rows: `per_row` threads per row, `width` per group."""
+    """How threads share a row: the `per_row` threads of the group."""
 
     per_row: int
-    width: int
     slots: int  # columns per thread, ceil(columns / per_row)
-
-    @property
-    def whole_group(self) -> bool:
-        return self.per_row == self.width
-
-    @property
-    def thread(self) -> str:
-        return "_tid" if self.whole_group else "_lane"
 
 
 def _extent(axes: tuple[str | None, ...], shape: tuple[int, ...]) -> int:
@@ -172,17 +159,14 @@ def lower_row_program(spec: KernelSpec, kernel_name: str | None = None) -> tuple
     if programs != -(-rows // rows_per_tile):
         raise EmitError("row programs need one program per row tile")
 
-    if columns <= _NARROW_COLUMNS:
-        layout = _Layout(SIMD_WIDTH, SIMDGROUPS * SIMD_WIDTH, -(-columns // SIMD_WIDTH))
-    else:
-        threads = -(-columns // _COLUMNS_PER_THREAD)
-        per_row = min(_MAX_THREADS, -(-threads // SIMD_WIDTH) * SIMD_WIDTH)
-        layout = _Layout(per_row, per_row, -(-columns // per_row))
+    threads = -(-columns // _COLUMNS_PER_THREAD)
+    per_row = min(_MAX_THREADS, -(-threads // SIMD_WIDTH) * SIMD_WIDTH)
+    layout = _Layout(per_row, -(-columns // per_row))
     cursor = Cursor()
     env = Environment()
-    if layout.whole_group:  # SIMD-group partials of reductions and scans, as bits
-        size = SIMD_WIDTH * (min(layout.slots, _MAX_CACHED) + 1)
-        cursor.allocate("uint", (size,), name="_partials", space="threadgroup")
+    # SIMD-group partials of reductions and scans, as bits.
+    size = SIMD_WIDTH * (min(layout.slots, _MAX_CACHED) + 1)
+    cursor.allocate("uint", (size,), name="_partials", space="threadgroup")
     refs: dict[Var, tuple[str, str, BlockInfo]] = {}
     for index, (ref, info) in enumerate(zip(spec.jaxpr.invars, infos, strict=True)):
         block, array = info.block_shape, info.array_shape
@@ -221,16 +205,13 @@ def lower_row_program(spec: KernelSpec, kernel_name: str | None = None) -> tuple
         else f"min({rows_per_tile}, {rows} - (int)_pid.x * {rows_per_tile})"
     )
     body = _RowBody(cursor, env, refs, rows_per_tile, columns, layout, spec, even_rows)
-    if layout.whole_group:
-        header = f"for (uint _row = 0; _row < {valid_rows}; ++_row)"
-    else:
-        header = f"for (uint _row = _sg; _row < {valid_rows}; _row += {SIMDGROUPS})"
+    header = f"for (uint _row = 0; _row < {valid_rows}; ++_row)"
     body.loop_at = len(cursor.lines)
     with cursor.block(header):
         body.walk(spec.jaxpr.eqns, {})
     body.finish()
     source = _kernel_source(
-        kernel_name or spec.name, _threadgroup_params(spec), cursor, layout.width
+        kernel_name or spec.name, _threadgroup_params(spec), cursor, layout.per_row
     )
     return source, cursor.threadgroup_bytes
 
@@ -252,8 +233,6 @@ class _RowBody:
         # Work that needs a reduction over all rows, emitted after the loop.
         self.deferred: list[Callable[[], object]] = []
         self.deferred_vars: set[Var] = set()
-        # Row-reduction accumulators: name, type, combine, slots (0 for a scalar).
-        self.accumulators: list[tuple[str, str, Callable[[str, str], str], int]] = []
 
     def walk(self, eqns, scope: dict[Var, _Value]) -> dict[Var, _Value]:
         for eqn in eqns:
@@ -297,39 +276,8 @@ class _RowBody:
         self.in_loop = False
         if not self.deferred:
             return
-        cursor = self.cursor
-        if self.layout.whole_group:  # every thread saw every row
-            for emit in self.deferred:
-                emit()
-            return
-        # Each SIMD group saw every fourth row: combine into SIMD group 0.
-        for index, (acc, ctype, combine, slots) in enumerate(self.accumulators):
-            size = SIMDGROUPS * slots * SIMD_WIDTH if slots else SIMDGROUPS
-            scratch = f"_rows{index}"
-            self._declare(f"threadgroup uint {scratch}[{size}];")
-            cursor.account("uint", size, "threadgroup")
-            if slots:
-                with cursor.block(f"for (short _k = 0; _k < {slots}; ++_k)"):
-                    slot = f"(_sg * {slots} + _k) * {SIMD_WIDTH} + _lane"
-                    cursor.emit(f"{scratch}[{slot}] = {_to_bits(f'{acc}[_k]', ctype)};")
-            else:
-                with cursor.block("if (_lane == 0)"):
-                    cursor.emit(f"{scratch}[_sg] = {_to_bits(acc, ctype)};")
-        cursor.barrier()
-        with cursor.block("if (_sg == 0)"):
-            for index, (acc, ctype, combine, slots) in enumerate(self.accumulators):
-                scratch = f"_rows{index}"
-                with cursor.block(f"for (uint g = 1; g < {SIMDGROUPS}; ++g)"):
-                    if slots:
-                        with cursor.block(f"for (short _k = 0; _k < {slots}; ++_k)"):
-                            slot = f"(g * {slots} + _k) * {SIMD_WIDTH} + _lane"
-                            other = self._local(ctype, _from_bits(f"{scratch}[{slot}]", ctype))
-                            cursor.emit(f"{acc}[_k] = {combine(f'{acc}[_k]', other)};")
-                    else:
-                        other = self._local(ctype, _from_bits(f"{scratch}[g]", ctype))
-                        cursor.emit(f"{acc} = {combine(acc, other)};")
-            for emit in self.deferred:
-                emit()
+        for emit in self.deferred:  # every thread saw every row
+            emit()
 
     def _declare(self, line: str) -> None:
         """Put a declaration at kernel scope, before the row loop."""
@@ -424,7 +372,7 @@ class _RowBody:
                 self.cursor.emit(f"{pointer}[{row}{column}] = {ctype}({element});")
         elif kind in ("rows", "tile scalar") and not value.by_column:
             index = "_row" if kind == "rows" else "0"
-            with self.cursor.block(f"if ({self.layout.thread} == 0)"):
+            with self.cursor.block("if (_tid == 0)"):
                 self.cursor.emit(f"{pointer}[{index}] = {ctype}({value.expr});")
         else:
             raise EmitError("this value does not fit the shape of its output")
@@ -472,16 +420,15 @@ class _RowBody:
             element = self._local(ctype, self._lane_expr(operand, column, slot, {}))
             self.cursor.emit(f"{acc} = {combine(acc, element)};")
         self._simd_reduce(acc, ctype, op)
-        if self.layout.whole_group:
-            # Combine the SIMD groups' partials; every group reads them all.
-            groups = self.layout.width // SIMD_WIDTH
-            with self.cursor.block("if (_lane == 0)"):
-                self.cursor.emit(f"_partials[_sg] = {_to_bits(acc, ctype)};")
-            self.cursor.barrier()
-            partial = _from_bits("_partials[_lane]", ctype)
-            self.cursor.emit(f"{acc} = _lane < {groups} ? {partial} : {identity};")
-            self._simd_reduce(acc, ctype, op)
-            self.cursor.barrier()
+        # Combine the SIMD groups' partials; every group reads them all.
+        groups = self.layout.per_row // SIMD_WIDTH
+        with self.cursor.block("if (_lane == 0)"):
+            self.cursor.emit(f"_partials[_sg] = {_to_bits(acc, ctype)};")
+        self.cursor.barrier()
+        partial = _from_bits("_partials[_lane]", ctype)
+        self.cursor.emit(f"{acc} = _lane < {groups} ? {partial} : {identity};")
+        self._simd_reduce(acc, ctype, op)
+        self.cursor.barrier()
         # The accumulator is scoped to the row loop when declared in it.
         return _Value(kept, ctype, expr=acc, per_row=self.in_loop)
 
@@ -521,11 +468,9 @@ class _RowBody:
             with self._pass(self.columns) as (column, slot):
                 element = self._local(ctype, self._lane_expr(operand, column, slot, {}))
                 self.cursor.emit(f"{acc}[{slot}] = {combine(f'{acc}[{slot}]', element)};")
-            self.accumulators.append((acc, ctype, combine, slots))
             return _Value(kept, ctype, cache=f"{acc}[$k]", extent=self.columns, per_row=False)
         self._declare(f"{ctype} {acc} = {identity};")
         self.cursor.emit(f"{acc} = {combine(acc, self._local(ctype, operand.expr or ''))};")
-        self.accumulators.append((acc, ctype, combine, 0))
         return _Value(kept, ctype, expr=acc, per_row=False)
 
     def _scan(self, eqn, scope) -> _Value:
@@ -577,37 +522,35 @@ class _RowBody:
         result, carry = cursor.fresh("_scan"), cursor.fresh("_carry")
         cursor.emit(f"{ctype} {result}[{layout.slots}];")
         with cursor.block(f"{UNROLL} for (short _k = 0; _k < {layout.slots}; ++_k)"):
-            cursor.emit(f"const uint _c = {layout.thread} + _k * {layout.per_row};")
+            cursor.emit(f"const uint _c = _tid + _k * {layout.per_row};")
             element = self._lane_expr(operand, "_c", "_k", {})
             value = cursor.fresh("_v")
             cursor.emit(f"{ctype} {value} = _c < {self.columns} ? {ctype}({element}) : {identity};")
             scan_lanes(value)
             cursor.emit(f"{result}[_k] = {value};")
-            if layout.whole_group:
-                with cursor.block(f"if (_lane == {total_lane})"):
-                    slot = f"_k * {SIMD_WIDTH} + _sg"
-                    cursor.emit(f"_partials[{slot}] = {_to_bits(value, ctype)};")
-        if layout.whole_group:
-            # The first SIMD group turns each chunk's SIMD-group totals into
-            # exclusive prefixes, and records the chunk's total after them.
-            groups = layout.width // SIMD_WIDTH
-            cursor.barrier()
-            with (
-                cursor.block("if (_sg == 0)"),
-                cursor.block(f"{UNROLL} for (short _k = 0; _k < {layout.slots}; ++_k)"),
-            ):
-                partial = _from_bits(f"_partials[_k * {SIMD_WIDTH} + _lane]", ctype)
-                cursor.emit(f"{ctype} _p = _lane < {groups} ? {partial} : {identity};")
-                scan_lanes("_p")
-                cursor.emit(f"{ctype} _before = {shuffle}(_p, 1);")
-                with cursor.block(f"if (_lane == {end_lane})"):
-                    cursor.emit(f"_before = {identity};")
-                before = _to_bits("_before", ctype)
-                cursor.emit(f"_partials[_k * {SIMD_WIDTH} + _lane] = {before};")
-                with cursor.block(f"if (_lane == {total_lane})"):
-                    total_slot = f"{layout.slots * SIMD_WIDTH} + _k"
-                    cursor.emit(f"_partials[{total_slot}] = {_to_bits('_p', ctype)};")
-            cursor.barrier()
+            with cursor.block(f"if (_lane == {total_lane})"):
+                slot = f"_k * {SIMD_WIDTH} + _sg"
+                cursor.emit(f"_partials[{slot}] = {_to_bits(value, ctype)};")
+        # The first SIMD group turns each chunk's SIMD-group totals into
+        # exclusive prefixes, and records the chunk's total after them.
+        groups = layout.per_row // SIMD_WIDTH
+        cursor.barrier()
+        with (
+            cursor.block("if (_sg == 0)"),
+            cursor.block(f"{UNROLL} for (short _k = 0; _k < {layout.slots}; ++_k)"),
+        ):
+            partial = _from_bits(f"_partials[_k * {SIMD_WIDTH} + _lane]", ctype)
+            cursor.emit(f"{ctype} _p = _lane < {groups} ? {partial} : {identity};")
+            scan_lanes("_p")
+            cursor.emit(f"{ctype} _before = {shuffle}(_p, 1);")
+            with cursor.block(f"if (_lane == {end_lane})"):
+                cursor.emit(f"_before = {identity};")
+            before = _to_bits("_before", ctype)
+            cursor.emit(f"_partials[_k * {SIMD_WIDTH} + _lane] = {before};")
+            with cursor.block(f"if (_lane == {total_lane})"):
+                total_slot = f"{layout.slots * SIMD_WIDTH} + _k"
+                cursor.emit(f"_partials[{total_slot}] = {_to_bits('_p', ctype)};")
+        cursor.barrier()
         cursor.emit(f"{ctype} {carry} = {identity};")
         slots = (
             f"for (short _k = {layout.slots - 1}; _k >= 0; --_k)"
@@ -615,18 +558,13 @@ class _RowBody:
             else f"for (short _k = 0; _k < {layout.slots}; ++_k)"
         )
         with cursor.block(f"{UNROLL} {slots}"):
-            if layout.whole_group:
-                before = _from_bits(f"_partials[_k * {SIMD_WIDTH} + _sg]", ctype)
-                total = _from_bits(f"_partials[{layout.slots * SIMD_WIDTH} + _k]", ctype)
-                value = combine(before, f"{result}[_k]")
-            else:
-                total = f"simd_broadcast({result}[_k], {total_lane})"
-                value = f"{result}[_k]"
+            before = _from_bits(f"_partials[_k * {SIMD_WIDTH} + _sg]", ctype)
+            total = _from_bits(f"_partials[{layout.slots * SIMD_WIDTH} + _k]", ctype)
+            value = combine(before, f"{result}[_k]")
             cursor.emit(f"const {ctype} _chunk_total = {total};")
             cursor.emit(f"{result}[_k] = {combine(carry, value)};")
             cursor.emit(f"{carry} = {combine(carry, '_chunk_total')};")
-        if layout.whole_group:
-            cursor.barrier()
+        cursor.barrier()
         return dataclasses.replace(
             operand,
             cache=f"{result}[$k]",
@@ -757,7 +695,7 @@ class _RowBody:
         layout = self.layout
         slots = -(-extent // layout.per_row)
         with self.cursor.block(f"{UNROLL} for (short _k = 0; _k < {slots}; ++_k)"):
-            self.cursor.emit(f"const uint _c = {layout.thread} + _k * {layout.per_row};")
+            self.cursor.emit(f"const uint _c = _tid + _k * {layout.per_row};")
             if extent % layout.per_row:
                 with self.cursor.block(f"if (_c < {extent})"):
                     yield "_c", "_k"
