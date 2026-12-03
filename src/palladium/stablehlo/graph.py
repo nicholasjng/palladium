@@ -125,8 +125,6 @@ class While:
     # Iterations, when the loop provably counts to a constant bound. None:
     # the host reads `condition` before every iteration.
     trips: int | None
-    # Integer scalar carries with known values: carry index to (start, step).
-    inductions: dict[int, tuple[int, int]]
     condition: Node
     # Host calls and loops in the body that run for their effect, in order.
     effects: list[Host | While] = dataclasses.field(default_factory=list)
@@ -301,8 +299,7 @@ def _inductions(
 ) -> dict[int, tuple[int, int]]:
     """Integer scalar carries that start at a constant and add a constant each iteration.
 
-    Maps carry index to (start, step). Their value in every iteration is
-    known, so no kernel needs to compute them.
+    Maps carry index to (start, step); a loop's trip count follows from one.
     """
     found = {}
     for k, (parameter, start, result) in enumerate(
@@ -1199,9 +1196,7 @@ def import_graph(
                         inputs.append(env[value])
                 inductions = _inductions(parameters, inputs, body)
                 trips = _trip_count(condition, parameters, inputs, body, inductions)
-                if trips is None:
-                    inductions = {}
-                loop = While(inputs, parameters, body, trips, inductions, condition, body_effects)
+                loop = While(inputs, parameters, body, trips, condition, body_effects)
                 if trips is None or hosts > before:
                     loop.guards = tuple(guards)
                 results: list[Node] = [
