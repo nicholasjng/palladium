@@ -15,7 +15,7 @@ from palladium.diagnostics import explain_spec
 from palladium.errors import EmitError
 
 
-def _spec(*, causal: bool = False, tile_q: int = 16, tile_k: int = 16, head_dim: int = 64):
+def _spec(*, causal: bool = False, tile_q: int = 32, tile_k: int = 16, head_dim: int = 64):
     shape = (1, 32, 2, head_dim)
     call = attention_call(shape, tile_q=tile_q, tile_k=tile_k, causal=causal)
     args = (jax.ShapeDtypeStruct(shape, jnp.float32),) * 3
@@ -28,7 +28,7 @@ def _cross_attention_spec(
     *,
     heads: int = 2,
     head_dim: int = 64,
-    tile_q: int = 16,
+    tile_q: int = 32,
     tile_k: int = 16,
 ):
     q_shape = (1, query_length, heads, head_dim)
@@ -71,32 +71,9 @@ def _replace_scan_body(spec, transform, transform_outer=None):
     return dataclasses.replace(spec, jaxpr=outer)
 
 
-@pytest.mark.parametrize("causal", [False, True])
-def test_tensorops_attention_fuses_both_dots_into_one_threadgroup(causal):
-    """Check fused score/value TensorOps, online softmax, and causal masking within one cooperative
-    program."""
-    spec = _spec(causal=causal)
-    source, stats = palladium.emit.emit_msl_stats(spec, dot_general="tensorops")
-
-    # The score product reads K transposed; the value product does not.
-    assert source.count(".run(") == 2
-    assert "16, 16, 64, false, true, false);" in source
-    assert "16, 64, 16, false, false, false," in source
-    # The accumulator is the value matmul's cooperative tensor, not shared memory.
-    assert "acc.get_multidimensional_index(" in source
-    assert source.count("threadgroup_barrier(mem_flags::mem_threadgroup)") == 4
-    if causal:
-        assert "k_start < (((q_start + BQ + BK - 1) / BK) * BK)" in source
-    else:
-        assert "k_start < 32" in source
-    assert ("(k_start + lane) <= (q_start + row)" in source) is causal
-    assert stats.thread_bytes == 0
-    assert stats.threadgroup_bytes == (16 * 16 + 3 * 16) * 4
-
-
 @pytest.mark.parametrize(
     ("query_length", "key_length", "heads", "head_dim", "tile_k"),
-    [(32, 64, 2, 64, 16), (16, 4096, 8, 16, 64)],  # the second: SAM2's token-to-image attention
+    [(32, 64, 2, 64, 16), (32, 4096, 8, 16, 64)],
 )
 def test_tensorops_attention_supports_distinct_query_and_key_lengths(
     query_length, key_length, heads, head_dim, tile_k
@@ -104,12 +81,12 @@ def test_tensorops_attention_supports_distinct_query_and_key_lengths(
     """Check that noncausal cooperative attention addresses and loops over keys by their own
     length."""
     spec = _cross_attention_spec(
-        query_length, key_length, heads=heads, head_dim=head_dim, tile_q=16, tile_k=tile_k
+        query_length, key_length, heads=heads, head_dim=head_dim, tile_q=32, tile_k=tile_k
     )
     source = palladium.emit_msl(spec, dot_general="tensorops")
 
-    assert f"const uint q_base = (batch * {query_length} * {heads} + head) * D;" in source
-    assert f"const uint kv_base = (batch * {key_length} * {heads} + head) * D;" in source
+    assert f"q_base = (group.x * {query_length} * {heads} + group.y) * {head_dim};" in source
+    assert f"kv_base = (group.x * {key_length} * {heads} + group.y) * {head_dim};" in source
     assert f"k_start < {key_length}" in source
 
 
@@ -156,54 +133,60 @@ def test_tensorops_attention_explain_scales_batch_axis_for_cooperative_groups():
     """Check that attention diagnostics report the cooperative group and scaled batch grid axis."""
     diagnostics = explain_spec(_spec(), dot_general="tensorops")
 
-    assert diagnostics.grid == (128, 2, 2)
+    assert diagnostics.grid == (128, 2, 1)
     assert diagnostics.threadgroup == (128, 1, 1)
-    assert diagnostics.threadgroup_bytes == (16 * 16 + 3 * 16) * 4
+    assert diagnostics.threadgroup_bytes == 2 * 16 * (64 + 4) * 4
     assert diagnostics.cooperative
 
 
 def test_tensorops_attention_emits_large_query_tile_with_bounded_shared_memory():
-    """Check that a 64-row query tile keeps shared storage to the score tile and row state."""
+    """Check that a 64-row query tile keeps shared storage to the staged K and V tiles."""
     shape = (1, 64, 1, 64)
     call = attention_call(shape, tile_q=64, tile_k=32)
     args = (jax.ShapeDtypeStruct(shape, jnp.float32),) * 3
     _, stats = palladium.emit.emit_msl_stats(palladium.trace(call, *args), dot_general="tensorops")
 
-    assert stats.threadgroup_bytes == (64 * 32 + 3 * 64) * 4
+    assert stats.threadgroup_bytes == 2 * 32 * (64 + 4) * 4
 
 
-@pytest.mark.parametrize("head_dim", [16, 48])
-def test_tensorops_attention_supports_multiples_of_sixteen_head_dimensions(head_dim):
-    """Check that the matmul2d descriptors and the softmax scale follow the head dimension."""
+@pytest.mark.parametrize("head_dim", [16, 48, 56])
+def test_tensorops_attention_scales_scores_by_the_head_dimension(head_dim):
+    """Check that the softmax scale follows the head dimension."""
     source = palladium.emit_msl(_spec(head_dim=head_dim), dot_general="tensorops")
 
-    assert f"16, 16, {head_dim}, false, true, false);" in source
-    assert f"16, {head_dim}, 16, false, false, false," in source
     literals = [float(x) for x in re.findall(r"\b(\d*\.\d+(?:e-?\d+)?)f\b", source)]
     assert any(x == pytest.approx(head_dim**-0.5, rel=1e-6) for x in literals)
 
 
-@pytest.mark.parametrize(("tile_q", "head_dim"), [(8, 64), (16, 24)])
-def test_matmul2d_attention_rejects_sizes_off_multiples_of_sixteen(tile_q, head_dim):
-    """Verify that the matmul2d schedule rejects query tiles and head dimensions that are not
-    multiples of sixteen."""
-    with pytest.raises(EmitError, match="multiples of 16"):
-        palladium.emit_msl(_spec(tile_q=tile_q, head_dim=head_dim), dot_general="tensorops")
+@pytest.mark.parametrize(
+    ("tile_q", "tile_k", "head_dim", "message"),
+    [
+        (16, 16, 64, "multiple of 32 rows"),
+        (32, 16, 20, "multiples of 8"),
+        (32, 32, 128, "threadgroup memory"),  # K and V tiles too large to stage
+    ],
+)
+def test_attention_rejects_tiles_the_schedule_cannot_hold(tile_q, tile_k, head_dim, message):
+    """Verify that query tiles off multiples of 32, head dimensions off multiples of 8 and
+    K and V tiles beyond threadgroup memory are rejected."""
+    spec = _spec(tile_q=tile_q, tile_k=tile_k, head_dim=head_dim)
+    with pytest.raises(EmitError, match=message):
+        palladium.emit_msl(spec, dot_general="tensorops")
 
 
+@pytest.mark.parametrize("dot_general", ["tensorops", "simdgroup"])
 @pytest.mark.parametrize("causal", [False, True])
-def test_simdgroup_attention_keeps_the_softmax_in_registers(causal):
-    """Under `dot_general="simdgroup"`, both products use `simdgroup_matrix`, scores
-    never touch threadgroup memory, and a key step has only the two barriers around
-    staging K and V; 16-row query tiles keep the `matmul2d` schedule."""
+def test_attention_keeps_the_softmax_in_registers(causal, dot_general):
+    """Both products use `simdgroup_matrix`, scores never touch threadgroup memory, and a
+    key step has only the two barriers around staging K and V."""
     spec = _spec(causal=causal, tile_q=32, tile_k=16)
-    msl, stats = palladium.emit.emit_msl_stats(spec, dot_general="simdgroup")
+    msl, stats = palladium.emit.emit_msl_stats(spec, dot_general=dot_general)
     assert "simdgroup_mma" in msl
     assert "matmul2d" not in msl and "scores" not in msl
     assert msl.count("threadgroup_barrier") == 2
+    assert stats.thread_bytes == 0
     assert stats.threadgroup_bytes == 2 * 16 * (64 + 4) * 4
     assert ("> q_start" in msl) == causal  # masking only blocks crossing the diagonal
-    assert "matmul2d" in palladium.emit_msl(_spec(causal=causal), dot_general="simdgroup")
 
 
 def _logsumexp_spec(kernel=None):
@@ -226,13 +209,10 @@ def _logsumexp_spec(kernel=None):
 
 
 def test_simdgroup_attention_stores_the_logsumexp():
-    """A second output of max + log(sum) per row is stored by one lane per row; the
-    `matmul2d` schedule does not support it."""
+    """A second output of max + log(sum) per row is stored by one lane per row."""
     msl = palladium.emit_msl(_logsumexp_spec(), dot_general="simdgroup")
     assert "device float* logsumexp [[buffer(4)]]" in msl
     assert "_m[i] + precise::log(_l[i])" in msl
-    with pytest.raises(EmitError, match="logsumexp output needs"):
-        palladium.emit_msl(_logsumexp_spec(), dot_general="tensorops")
 
 
 def test_attention_rejects_other_second_outputs():

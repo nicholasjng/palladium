@@ -23,7 +23,7 @@ from palladium import _runtime
 from palladium.device import device_limits
 from palladium.emit.tensorops import declared_threadgroup_width
 
-HEAD_DIM, TILE_Q, TILE_K = 64, 32, 64
+HEAD_DIM, TILE_Q, TILE_K = 64, 32, 32
 
 BATCH = 1
 HEADS = 4
@@ -41,7 +41,10 @@ BASE_CASES = [
     for causal in (False, True)
     for head_dim in HEAD_DIMS
 ]
-TILE_CONFIGS = ((16, 16), (16, 32), (16, 64), (16, 128), (32, 32), (32, 128), (64, 32), (64, 64))
+# Query tiles are multiples of 32 rows; 2 * tile_k * (head_dim + 4) floats of K and V
+# must fit threadgroup memory, which the sweep's largest key tiles do only for
+# narrow heads.
+TILE_CONFIGS = ((32, 16), (32, 32), (32, 64), (32, 128), (64, 16), (64, 32))
 SWEEP_CASES = [
     {
         "sequence_length": 4096,
@@ -52,7 +55,7 @@ SWEEP_CASES = [
     }
     for head_dim in (16, 32, 64)
     for tile_q, tile_k in TILE_CONFIGS
-    if (tile_q, tile_k) != (TILE_Q, TILE_K)
+    if (tile_q, tile_k) != (TILE_Q, TILE_K) and 2 * tile_k * (head_dim + 4) * 4 <= 32768
 ]
 CASES = BASE_CASES + SWEEP_CASES
 IDS = [
@@ -94,13 +97,13 @@ def bench_pallas_flash_attention(
     causal : bool
         Apply causal masking.
     head_dim : int
-        Features per attention head, divisible by sixteen for TensorOps.
+        Features per attention head, divisible by eight.
     tile_q : int
         Query rows per program; cooperative emission requires a positive multiple of
-        sixteen.
+        32.
     tile_k : int
         Keys processed per scan step; key length must divide evenly into tiles and
-        cooperative emission requires a multiple of sixteen.
+        cooperative emission requires a multiple of eight.
 
     Notes
     -----

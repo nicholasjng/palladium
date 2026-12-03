@@ -17,7 +17,7 @@ file runs once per backend and the comparison is one command.
 | `bench_kernels.py` | GEMM in float32, float16 and bfloat16; attention forward and backward; embedding gather and scatter-add | `metal`, `mps`, or MLX directly; skips `cpu` |
 | `bench_roofline.py` | copy bandwidth, `simdgroup_matrix` peak, Pallas matmuls through `matmul2d` and `simdgroup_matrix`, `plmtl` matmuls, an elementwise kernel in tiles and rows, flash attention; GPU time from the command buffer | Palladium's runtime |
 | `bench_row_programs.py` | softmax, layer norm and cumsum as row programs, in GB/s | Palladium's runtime |
-| `bench_pallas_flash_attention.py` | the `matmul2d` attention schedule across lengths, head sizes and tiles | Palladium's runtime |
+| `bench_pallas_flash_attention.py` | the cooperative attention lowering across lengths, head sizes and tiles | Palladium's runtime |
 | `bench_cnf_training.py` | CNF updates per variant and checkpoint interval, on `metal` and `cpu`, waiting for each update | `metal,cpu` |
 | `bench_rk4_ensemble.py` | the Lotka–Volterra RK4 ensemble as a Pallas kernel, through `metal_call`, and in plain JAX | `metal,cpu` |
 | `bench_sir_simulators.py` | the SIR simulator of `examples/sbi_sir.py` in NumPy and PyTorch (eager on CPU and MPS, `torch.compile`) | `uv run --with torch` |
