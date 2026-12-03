@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import math
 
 from jax.extend.core import Jaxpr, JaxprEqn, Var
 
@@ -18,7 +17,6 @@ from palladium.emit.core import (
     rule,
     shaped,
 )
-from palladium.errors import EmitError
 
 
 @rule("program_id")
@@ -140,7 +138,7 @@ def _consumed_only_as_scan_xs(env: Environment, var: Var) -> bool:
 def _nbytes(var: Var) -> int:
     """Return the logical byte size of a shaped variable; scalars count as one element."""
     aval = shaped(var.aval)
-    return math.prod(aval.shape) * aval.dtype.itemsize
+    return aval.size * aval.dtype.itemsize
 
 
 def store_or_declare(env: Environment, cursor: Cursor, var: Var, *, min_bytes: int = 0) -> CVal:
@@ -155,8 +153,7 @@ def store_or_declare(env: Environment, cursor: Cursor, var: Var, *, min_bytes: i
     target = store_target(env, var, mapped=True) if _nbytes(var) >= min_bytes else None
     if target is None:
         return declare(env, cursor, var)
-    shape = tuple(int(d) for d in shaped(var.aval).shape)
-    return env.bind(var, dataclasses.replace(target, shape=shape or (1,)))
+    return env.bind(var, dataclasses.replace(target, shape=shaped(var.aval).shape or (1,)))
 
 
 def store_target(env: Environment, outvar: Var, *, mapped: bool = False) -> CVal | None:
@@ -202,7 +199,7 @@ def store_target(env: Environment, outvar: Var, *, mapped: bool = False) -> CVal
     ):
         return None
     aval = shaped(outvar.aval)
-    if ref.size != math.prod(aval.shape) or ref.ctype != msl_type(aval.dtype):
+    if ref.size != aval.size or ref.ctype != msl_type(aval.dtype):
         return None
     return ref
 
@@ -278,18 +275,16 @@ def _rule_while(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     body_nconsts: int = eqn.params["body_nconsts"]
     cond_jaxpr = eqn.params["cond_jaxpr"]
     body_jaxpr = eqn.params["body_jaxpr"]
-    if cond_jaxpr.consts or body_jaxpr.consts:
-        raise EmitError("while with jaxpr consts is unsupported")
 
     cond_consts = [env.val(v) for v in eqn.invars[:cond_nconsts]]
     body_consts = [env.val(v) for v in eqn.invars[cond_nconsts : cond_nconsts + body_nconsts]]
     carries = _bind_carries(env, cursor, eqn.invars[cond_nconsts + body_nconsts :], eqn.outvars)
 
     with cursor.block("while (true)"):
-        (pred,) = emit_jaxpr(env, cursor, cond_jaxpr.jaxpr, cond_consts + carries)
+        (pred,) = emit_jaxpr(env, cursor, cond_jaxpr, cond_consts + carries)
         with cursor.block(f"if (!{pred.at('0')})"):
             cursor.emit("break;")
-        outs = emit_jaxpr(env, cursor, body_jaxpr.jaxpr, body_consts + carries)
+        outs = emit_jaxpr(env, cursor, body_jaxpr, body_consts + carries)
         copy_back_carries(cursor, outs, carries)
 
 
@@ -311,8 +306,6 @@ def _rule_cond(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 
     n = len(branches)
     for i, branch in enumerate(branches):
-        if branch.consts:
-            raise EmitError("cond with jaxpr consts is unsupported")
         if n == 1:
             header = "if (true)"
         elif i == 0:
@@ -322,6 +315,6 @@ def _rule_cond(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
         else:
             header = "else"
         with cursor.block(header):
-            vals = emit_jaxpr(env, cursor, branch.jaxpr, list(ops))
+            vals = emit_jaxpr(env, cursor, branch, list(ops))
             for out, val in zip(outs, vals, strict=True):
                 cursor.copy(out, val, out.size)

@@ -138,10 +138,10 @@ def _assemble(
         edge = any(a % b for a, b in zip(info.array_shape, full))
         # An index map takes the grid coordinates, then the prefetched scalar
         # operands, which lead the kernel's refs and so are bound by now.
-        coordinates = min(len(spec.grid), len(info.index_map_jaxpr.jaxpr.invars))
+        coordinates = min(len(spec.grid), len(info.index_map_jaxpr.invars))
         pids = [CVal(f"(int){env.pids[d]}", (), "int") for d in range(coordinates)]
-        pids += ref_vals[: len(info.index_map_jaxpr.jaxpr.invars) - coordinates]
-        origins = emit_jaxpr(env, cursor, info.index_map_jaxpr.jaxpr, pids)
+        pids += ref_vals[: len(info.index_map_jaxpr.invars) - coordinates]
+        origins = emit_jaxpr(env, cursor, info.index_map_jaxpr, pids)
         if all(origin.expr.lstrip("-").isdigit() for origin in origins):
             offset = str(sum(int(origin.expr) * step for origin, step in zip(origins, steps)))
         else:

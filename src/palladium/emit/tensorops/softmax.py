@@ -2,7 +2,7 @@
 
 The attention recognizer accepts only kernels whose scan body is exactly this
 update of each query row's running maximum, sum and weighted values over one
-key tile, so the emitters write it directly:
+key tile, so the emitter writes it directly:
 
     block_max = max(scores)                  scores scaled, future keys at -inf
     new_max   = max(old_max, block_max)
@@ -17,13 +17,7 @@ sum, so the row is NaN either way.
 
 from __future__ import annotations
 
-from palladium.emit.core import Cursor
-
-from ._shared import UNROLL
-
-
-def _old_scale(old_max: str, new_max: str, old_sum: str) -> str:
-    return f"(0.0f < {old_sum}) ? exp({old_max} - {new_max}) : 0.0f"
+from palladium.emit.core import UNROLL, Cursor
 
 
 def emit_online_softmax_fragments(
@@ -62,7 +56,7 @@ def emit_online_softmax_fragments(
         f"{UNROLL} for (short j = 0; j < {columns // 8}; ++j) "
         f"{UNROLL} for (short c = 0; c < 2; ++c)"
     )
-    with cursor.block(f"{UNROLL} for (short i = 0; i < {fragment_rows}; ++i)"):
+    with cursor.unrolled(i=fragment_rows):
         with cursor.block(elements):
             cursor.emit(f"_s[i][j][c] = (_s[i][j][c] * {scale});")
         if causal is not None:
@@ -75,7 +69,7 @@ def emit_online_softmax_fragments(
         for mask in (1, 8):
             cursor.emit(f"block_max = max(block_max, simd_shuffle_xor(block_max, {mask}));")
         cursor.emit("const float new_max = max(_m[i], block_max);")
-        cursor.emit(f"const float old_scale = {_old_scale('_m[i]', 'new_max', '_l[i]')};")
+        cursor.emit("const float old_scale = (0.0f < _l[i]) ? exp(_m[i] - new_max) : 0.0f;")
         cursor.emit("float block_sum = 0.0f;")
         with cursor.block(elements):
             cursor.emit("_s[i][j][c] = exp((_s[i][j][c] - new_max));")

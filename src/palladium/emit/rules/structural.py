@@ -41,7 +41,7 @@ def _rule_iota(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     """
     dimension = int(eqn.params["dimension"])
     aval = shaped(eqn.outvars[0].aval)
-    shape = tuple(int(d) for d in aval.shape)
+    shape = aval.shape
     if shape and reads_by_flat_index(env, eqn.outvars[0]):
         stride = element_strides(shape)[dimension]
         coordinate = "$i" if stride == 1 else f"($i / {stride})"

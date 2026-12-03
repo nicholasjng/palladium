@@ -7,7 +7,7 @@ body surfaces in the outer equation's effects.
 
 from __future__ import annotations
 
-from jax._src.state.types import AccumEffect, RefEffect, WriteEffect  # no public names
+from jax._src.state.types import AccumEffect, ReadEffect, RefEffect, WriteEffect  # no public names
 from jax.extend.core import Effect, Jaxpr, JaxprEqn, Var
 
 __all__ = ["eqn_reads_ref", "eqn_writes_ref", "foreign_effects"]
@@ -24,12 +24,7 @@ def foreign_effects(jaxpr: Jaxpr) -> list[Effect]:
 
 def eqn_reads_ref(eqn: JaxprEqn, ref: Var) -> bool:
     """Whether `eqn` may read `ref`, directly or inside nested control flow."""
-    return any(
-        isinstance(e, RefEffect)
-        and not isinstance(e, (WriteEffect, AccumEffect))
-        and e.input is ref
-        for e in eqn.effects
-    )
+    return any(isinstance(e, ReadEffect) and e.input is ref for e in eqn.effects)
 
 
 def eqn_writes_ref(eqn: JaxprEqn, ref: Var) -> bool:

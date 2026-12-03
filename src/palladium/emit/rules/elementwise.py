@@ -57,7 +57,7 @@ def _fuses_into_consumer(env: Environment, var, shape: tuple[int, ...], ops: lis
     while consumer is not None and consumer.primitive.name == "jit":
         if consumer.invars.count(var) != 1:
             return False
-        body = consumer.params["jaxpr"].jaxpr
+        body = consumer.params["jaxpr"]
         var = body.invars[consumer.invars.index(var)]
         uses = [eqn for eqn in body.eqns if var in eqn.invars]
         if var in body.outvars or len(uses) != 1:
@@ -71,7 +71,7 @@ def _fuses_into_consumer(env: Environment, var, shape: tuple[int, ...], ops: lis
         return bool(shape) and all(op.shape in ((), shape) for op in ops)
     if not lowers_elementwise(consumer):
         return False
-    consumer_shape = tuple(int(d) for d in shaped(consumer.outvars[0].aval).shape)
+    consumer_shape = shaped(consumer.outvars[0].aval).shape
     if consumer_shape != shape or not shape:
         return False
     # The consumer must evaluate this operand exactly once per element, so
@@ -160,7 +160,7 @@ def _rule_elementwise(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     operand consumed.
     """
     out_aval = shaped(eqn.outvars[0].aval)
-    out_shape = tuple(int(d) for d in out_aval.shape)
+    out_shape = out_aval.shape
     out_ctype = msl_type(out_aval.dtype)
     ops = [env.val(v) for v in eqn.invars]
     opname = eqn.primitive.name

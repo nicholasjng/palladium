@@ -22,12 +22,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
+from jax import ffi
 from jax._src import (  # the primitives and their rules have no public names
     callback as jax_callback,
     checkify,
     debugging,
     effects,
-    ffi,
 )
 from jax._src.interpreters import mlir
 from jax._src.lax import linalg
@@ -81,8 +81,8 @@ def emit(
     index = next(_indices)
     _functions[index] = entry
     ctx.module_context.add_keepalive(entry)
-    rule = ffi.build_ffi_lowering_function(TARGET, has_side_effect=effect)
-    return rule(ctx, *operands, index=np.uint64(index)).results
+    rule = ffi.ffi_lowering(TARGET, has_side_effect=effect)
+    return rule(ctx, *operands, index=np.uint64(index))
 
 
 def _typed(function: Callable, ctx: mlir.LoweringRuleContext) -> Callable:
@@ -131,30 +131,12 @@ def _debug_callback(ctx, *args, effect, partitioned, callback, **params):
     return emit(ctx, "jax.debug.callback", function, args, effect=True)
 
 
-def _debug_print(
-    ctx,
-    *args,
-    fmt,
-    ordered,
-    partitioned,
-    in_tree,
-    static_args,
-    np_printoptions,
-    has_placeholders,
-    logging_record,
-):
-    import functools
+def _debug_print(ctx, *args, ordered, **params):
+    def function(*arrays):
+        return debugging.debug_print_p.impl(*arrays, ordered=ordered, **params)
 
-    callback = functools.partial(
-        debugging._format_print_callback,
-        fmt,
-        dict(np_printoptions),
-        has_placeholders,
-        logging_record,
-    )
-    callback = debugging._make_flat_callback(in_tree, callback, static_args)
-    effect = debugging.ordered_debug_effect if ordered else debugging.debug_effect
-    return _debug_callback(ctx, *args, effect=effect, partitioned=partitioned, callback=callback)
+    _keep_tokens(ctx, debugging.ordered_debug_effect if ordered else debugging.debug_effect)
+    return emit(ctx, "jax.debug.print", function, args, effect=True)
 
 
 def _check(ctx, *args, err_tree, debug):

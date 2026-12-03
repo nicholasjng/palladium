@@ -222,6 +222,29 @@ ATAN2 = (
 }""",
 )
 
+# Threefry-2x32 with 20 rounds: the hash `jax.random` runs by default, and the
+# generator behind StableHLO's `rng_bits`. Five groups of four rounds alternate
+# between two rotation sets, each followed by a key-schedule addition. The rounds
+# are written out: as loops over a rotation table, a kernel hashing once per
+# element ran 10% slower on an M2.
+_THREEFRY_ROTATIONS = ((13, 15, 26, 6), (17, 29, 16, 24))
+_THREEFRY_ROUNDS = "".join(
+    "".join(
+        f"    x0 += x1;\n    x1 = ((x1 << {r}u) | (x1 >> {32 - r}u)) ^ x0;\n"
+        for r in _THREEFRY_ROTATIONS[group % 2]
+    )
+    + f"    x0 += ks{(group + 1) % 3};\n    x1 += ks{(group + 2) % 3} + {group + 1}u;\n"
+    for group in range(5)
+)
+THREEFRY = (
+    "threefry2x32",
+    f"""inline uint2 threefry2x32(uint2 key, uint2 counter) {{
+    uint ks0 = key.x, ks1 = key.y, ks2 = 0x1BD11BDAu ^ key.x ^ key.y;
+    uint x0 = counter.x + ks0, x1 = counter.y + ks1;
+{_THREEFRY_ROUNDS}    return uint2(x0, x1);
+}}""",
+)
+
 
 # The plain exp, log, pow and sqrt are approximations under RELAXED and FAST
 # math: log(1 + 1e-7) is 40% off, exp and pow up to 60 ulp. The precise::

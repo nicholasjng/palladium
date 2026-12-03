@@ -42,11 +42,14 @@ struct MRBuffer {
 
 namespace {
 
+// MRMathMode has MathMode's values, so converting is a cast.
+static_assert((int)MR_MATH_MODE_SAFE == (int)MathMode::Safe &&
+              (int)MR_MATH_MODE_RELAXED == (int)MathMode::Relaxed &&
+              (int)MR_MATH_MODE_FAST == (int)MathMode::Fast);
+
+// The caller frees the message with mr_free_error_message.
 void set_error(char** out_err_msg, const std::string& message) {
-    if (!out_err_msg) return;
-    *out_err_msg = (char*)std::malloc(message.size() + 1);
-    if (!*out_err_msg) return;
-    std::memcpy(*out_err_msg, message.c_str(), message.size() + 1);
+    if (out_err_msg) *out_err_msg = strdup(message.c_str());
 }
 
 // Maps exceptions to MRStatus.
@@ -146,14 +149,12 @@ class WrapCache {
     void insert(uintptr_t start, size_t length, std::vector<uint64_t> signature,
                 std::shared_ptr<Buffer> buffer) {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (auto it = entries_.begin(); it != entries_.end();) {
-            auto next = std::next(it);
-            if ((it->start == start && it->length == length) ||
-                region_signature(it->start, it->length) != it->signature) {
-                erase(it);
-            }
-            it = next;
-        }
+        std::erase_if(entries_, [&](const Entry& entry) {
+            bool stale = (entry.start == start && entry.length == length) ||
+                         region_signature(entry.start, entry.length) != entry.signature;
+            if (stale) bytes_ -= entry.length;
+            return stale;
+        });
         entries_.push_front({start, length, std::move(signature), std::move(buffer)});
         bytes_ += length;
         while (bytes_ > capacity_ && !entries_.empty()) erase(std::prev(entries_.end()));
@@ -201,22 +202,11 @@ MRStatus mr_compile_library(const char* msl_source, size_t msl_source_len, MRMat
     return mr_guard(out_err_msg, [&] {
         if (!out_library) throw std::invalid_argument("mr_compile_library: out_library is null");
         if (!msl_source) throw std::invalid_argument("mr_compile_library: msl_source is null");
-        MathMode mode;
-        switch (math_mode) {
-            case MR_MATH_MODE_SAFE:
-                mode = MathMode::Safe;
-                break;
-            case MR_MATH_MODE_RELAXED:
-                mode = MathMode::Relaxed;
-                break;
-            case MR_MATH_MODE_FAST:
-                mode = MathMode::Fast;
-                break;
-            default:
-                throw std::invalid_argument("mr_compile_library: unknown math_mode");
+        if (!is_math_mode((int)math_mode)) {
+            throw std::invalid_argument("mr_compile_library: unknown math_mode");
         }
-        auto* lib = new MRLibrary{
-            Library(runtime().device(), std::string(msl_source, msl_source_len), mode)};
+        auto* lib = new MRLibrary{Library(
+            runtime().device(), std::string(msl_source, msl_source_len), (MathMode)math_mode)};
         *out_library = lib;
     });
 }

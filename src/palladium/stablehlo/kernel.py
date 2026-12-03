@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Sequence
 
 import numpy as np
 
-from palladium.emit.numeric import ATAN2, FMOD, extremum_identity, format_scalar
+from palladium.emit.numeric import ATAN2, FMOD, THREEFRY, extremum_identity, format_scalar
 from palladium.errors import EmitError
 from palladium.stablehlo.graph import (
     WINDOW_LIMIT,
@@ -36,7 +36,6 @@ from palladium.stablehlo.scalar import (
     ELEMENTWISE,
     EXTRA,
     NARROW,
-    THREEFRY,
     TOTAL_ORDER,
     accumulator,
     ctype_of,

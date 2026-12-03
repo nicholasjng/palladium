@@ -25,7 +25,7 @@ from jax.experimental import pallas as pl
 from palladium.device import prefers_simdgroup_matrix
 from palladium.emit.tensorops import compile_kernel
 from palladium.launch import launch_geometry
-from palladium.stablehlo.graph import Constant, Node, Op
+from palladium.stablehlo.graph import Constant, Node, Op, dot_dimensions, transposed
 from palladium.trace import trace
 
 # Key tiles of the kernel, and its smallest query tile.
@@ -105,7 +105,7 @@ def _ordered(x: Node, batch: tuple[int, ...], length: int, head: int) -> Node:
     perm = (*batch, length, head)
     if perm == tuple(range(len(x.shape))):
         return x
-    return Op("transpose", [x], x.dtype, tuple(x.shape[d] for d in perm), {"perm": perm})
+    return transposed(x, perm)
 
 
 def match(node: Op, uses: Mapping[Node, int]) -> Attention | None:
@@ -155,17 +155,14 @@ def match(node: Op, uses: Mapping[Node, int]) -> Attention | None:
         return None
     q, k = product.operands
     b = product.attributes
-    free = [
-        tuple(d for d in range(len(x.shape)) if d not in b[f"{side}_batch"] + b[f"{side}_contract"])
-        for side, x in (("lhs", q), ("rhs", k))
-    ]
+    free = [dims for _, dims, _ in dot_dimensions(product)]
     if (
         any(x.dtype != np.float32 for x in (q, k, v))
         or len(b["lhs_contract"]) != 1
         or any(len(f) != 1 for f in free)
     ):
         return None
-    [v_head] = (d for d in range(rank) if d not in a["rhs_batch"] + a["rhs_contract"])
+    [v_head] = dot_dimensions(node)[1][1]
     queries, keys, head_dim = scores.shape[-2], scores.shape[-1], v.shape[v_head]
     # SIMD-group matrices are 8 wide, which fits heads such as SAM2's 56; the
     # tensor operations of GPUs with matrix accelerators take tiles of 16.

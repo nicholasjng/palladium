@@ -28,7 +28,7 @@ from jax.interpreters import mlir
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import stablehlo
 
-from palladium.stablehlo.graph import import_graph
+from palladium.stablehlo.graph import import_graph, is_complex
 from palladium.stablehlo.program import (
     Branch,
     HostCall,
@@ -82,7 +82,7 @@ def compile_program(code: bytes, share: bool = True) -> Program:
         main, parameters, results, effects, ops = import_graph(module)
         signature = ir.FunctionType(ir.TypeAttr(main.attributes["function_type"]).value)
         complex_values = [
-            ["complex<" in str(t) for t in types] for types in (signature.inputs, signature.results)
+            [is_complex(t) for t in types] for types in (signature.inputs, signature.results)
         ]
         aliases = []
         if "arg_attrs" in main.attributes:

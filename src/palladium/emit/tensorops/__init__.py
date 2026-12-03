@@ -3,21 +3,11 @@ threadgroup per program with Metal 4 TensorOps or `simdgroup_matrix`."""
 
 from palladium.trace import KernelSpec
 
-from ._shared import (
-    SIMDGROUPS,
-    _contains,
-    declared_threadgroup_width,
-    uses_tensorops,
-)
+from ._shared import _contains, declared_threadgroup_width, uses_tensorops
 from .attention import lower_attention
 from .matmul import lower_matmul
 
-__all__ = [
-    "SIMDGROUPS",
-    "compile_kernel",
-    "declared_threadgroup_width",
-    "uses_tensorops",
-]
+__all__ = ["compile_kernel", "declared_threadgroup_width", "uses_tensorops"]
 
 
 def compile_kernel(

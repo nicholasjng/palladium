@@ -6,17 +6,10 @@
 
 namespace {
 
-MTL::MathMode to_mtl(MathMode mode) {
-    switch (mode) {
-        case MathMode::Safe:
-            return MTL::MathModeSafe;
-        case MathMode::Relaxed:
-            return MTL::MathModeRelaxed;
-        case MathMode::Fast:
-            break;
-    }
-    return MTL::MathModeFast;
-}
+// MathMode has Metal's values, so converting is a cast.
+static_assert((int)MathMode::Safe == (int)MTL::MathModeSafe &&
+              (int)MathMode::Relaxed == (int)MTL::MathModeRelaxed &&
+              (int)MathMode::Fast == (int)MTL::MathModeFast);
 
 // Autoreleased into the enclosing AutoreleaseScope.
 MTL::CompileOptions* build_options(MathMode math_mode) {
@@ -25,7 +18,7 @@ MTL::CompileOptions* build_options(MathMode math_mode) {
         mtl_options->setLanguageVersion(MTL::LanguageVersion4_0);
     }
     if (__builtin_available(macOS 15.0, *)) {
-        mtl_options->setMathMode(to_mtl(math_mode));
+        mtl_options->setMathMode((MTL::MathMode)math_mode);
     } else {
         // mathMode is macOS 15+; the legacy boolean still keeps SAFE exact.
         mtl_options->setFastMathEnabled(math_mode != MathMode::Safe);

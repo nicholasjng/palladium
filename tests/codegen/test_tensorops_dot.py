@@ -274,6 +274,27 @@ def test_auto_falls_back_to_the_primitive_path_for_dots_tensorops_rejects():
         palladium.emit_msl(spec, dot_general="tensorops")
 
 
+@pytest.mark.parametrize("family", [9, 10])
+def test_cooperative_matmul_rejects_a_dot_contracting_the_leading_axes(monkeypatch, family):
+    """Check that `a.T @ b` written as a contraction of the leading axes of square tiles is
+    not lowered as `a @ b`: the cooperative policies raise EmitError, with `simdgroup_matrix`
+    as with `matmul2d`, and auto falls back to the primitive emitter, which rejects it too."""
+    import palladium.device
+
+    limits = {**palladium.device.device_limits(), "apple_gpu_family": family}
+    monkeypatch.setattr(palladium.device, "device_limits", lambda: limits)
+
+    def kernel(a_ref, b_ref, out_ref):
+        out_ref[...] = jax.lax.dot_general(a_ref[...], b_ref[...], (((0,), (0,)), ((), ())))
+
+    spec = _blocked_dot(kernel, m=128, n=128, k=64, tm=64, tn=64)
+    for policy in ("simdgroup", "tensorops"):
+        with pytest.raises(EmitError, match="row-major matrix contraction"):
+            palladium.emit_msl(spec, dot_general=policy)
+    with pytest.raises(EmitError, match="standard matmul contraction"):
+        palladium.emit_msl(spec)
+
+
 def test_tensorops_explain_reports_group_scaled_dispatch():
     """Check that explain reports cooperative execution with the required group and scaled grid."""
     f = palladium.metal_call(

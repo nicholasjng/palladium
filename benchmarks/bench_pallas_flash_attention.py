@@ -17,11 +17,11 @@ import jax
 import jax.numpy as jnp
 import mew
 import numpy as np
+import plugin_stats
 from flash_attention import attention_kernel, attention_specs, reference_attention
 
 from palladium import _runtime
 from palladium.device import device_limits
-from palladium.emit.tensorops import declared_threadgroup_width
 
 HEAD_DIM, TILE_Q, TILE_K = 64, 32, 32
 
@@ -120,7 +120,7 @@ def bench_pallas_flash_attention(
     grid, in_specs, out_specs = attention_specs(BATCH, sequence_length, HEADS, tile_q, head_dim)
     shape = jax.ShapeDtypeStruct(q.shape, jnp.float32)
     start = time.perf_counter()
-    source = palladium.debug_msl(
+    kernel, metal_grid, threadgroup = plugin_stats.cooperative_kernel(
         attention_kernel(tile_q=tile_q, tile_k=tile_k, head_dim=head_dim, causal=causal),
         shape,
         shape,
@@ -131,13 +131,9 @@ def bench_pallas_flash_attention(
         out_shape=shape,
         compiler_params=palladium.CompilerParams(dot_general="tensorops"),
     )
-    kernel = _runtime.Kernel(source, "palladium_kernel")
     compile_ms = (time.perf_counter() - start) * 1000
     output = np.empty(q.shape, np.float32)
     buffers = [q, k, v, output]
-    threadgroup = declared_threadgroup_width(source)
-    assert threadgroup is not None, "cooperative kernels declare their threadgroup width"
-    metal_grid = (BATCH * threadgroup, HEADS, sequence_length // tile_q)
 
     def execute() -> None:
         _runtime.run(kernel, buffers, metal_grid, threadgroup)

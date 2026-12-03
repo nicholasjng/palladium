@@ -158,27 +158,6 @@ SCALAR = {
 }
 
 
-# Threefry-2x32 with 20 rounds, the generator behind `rng_bits`.
-THREEFRY = (
-    "threefry2x32",
-    """inline uint2 threefry2x32(uint2 key, uint2 counter) {
-    uint ks[3] = {key.x, key.y, 0x1BD11BDAu ^ key.x ^ key.y};
-    uint x0 = counter.x + ks[0], x1 = counter.y + ks[1];
-    const uint rotations[8] = {13u, 15u, 26u, 6u, 17u, 29u, 16u, 24u};
-    for (uint group = 0u; group < 5u; ++group) {
-        for (uint k = 0u; k < 4u; ++k) {
-            uint r = rotations[(group % 2u) * 4u + k];
-            x0 += x1;
-            x1 = ((x1 << r) | (x1 >> (32u - r))) ^ x0;
-        }
-        x0 += ks[(group + 1u) % 3u];
-        x1 += ks[(group + 2u) % 3u] + group + 1u;
-    }
-    return uint2(x0, x1);
-}""",
-)
-
-
 def wide_scalar(name: str, ctype: str, values: list[str]) -> str:
     """64-bit integer expressions, with wrapping arithmetic and bounded shifts."""
     a, *rest = values

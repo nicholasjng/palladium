@@ -94,6 +94,9 @@ def msl_type(dtype: DTypeLike) -> str:
 CTYPE_BYTES = {ctype: dtype.itemsize for dtype, ctype in CTYPES.items()}
 
 PID = ("_pid.x", "_pid.y", "_pid.z")
+# Loops over register arrays are fully unrolled: otherwise the arrays live in
+# stack memory.
+UNROLL = '_Pragma("clang loop unroll(full)")'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -349,6 +352,16 @@ class Cursor:
             yield indices
 
     @contextlib.contextmanager
+    def unrolled(self, **extents: int | str) -> Generator[None]:
+        """Nested, fully unrolled loops, outermost first: each keyword names a
+        `short` index that counts from zero to its extent."""
+        with contextlib.ExitStack() as stack:
+            for index, extent in extents.items():
+                header = f"{UNROLL} for (short {index} = 0; {index} < {extent}; ++{index})"
+                stack.enter_context(self.block(header))
+            yield
+
+    @contextlib.contextmanager
     def strided_loop(
         self,
         start: str,
@@ -400,8 +413,6 @@ class Environment:
         Lowered values indexed by jaxpr variable.
     consumers : dict of Var to list
         Consuming equations at the current jaxpr level; None marks an escaping output.
-    producers : dict of Var to JaxprEqn
-        Defining equations used for lookahead.
     jit_outputs : dict of Var to Var
         Connections from inlined JIT outputs to their outer variables.
     no_stream_refs : frozenset of Var
@@ -429,7 +440,6 @@ class Environment:
         # Per jaxpr level, rebuilt before each (sub-)jaxpr is walked: a
         # cached jit body is shared, Vars and all, by every call to it.
         self.consumers: dict[Var, list[JaxprEqn | None]] = {}
-        self.producers: dict[Var, JaxprEqn] = {}
         # Outputs of the jit body being inlined, to the outer Vars they bind.
         self.jit_outputs: dict[Var, Var] = {}
         # How many bound variables hold each declared storage, whole or in part.
@@ -507,9 +517,7 @@ def literal(atom: Literal) -> CVal:
 def declare(env: Environment, cursor: Cursor, var: Var) -> CVal:
     """Allocate thread-local storage for `var` and bind it; `env.bind` reuses a value instead."""
     aval = shaped(var.aval)
-    ctype = msl_type(aval.dtype)
-    shape = tuple(int(d) for d in aval.shape)
-    cval = cursor.allocate(ctype, shape)
+    cval = cursor.allocate(msl_type(aval.dtype), aval.shape)
     env.bind(var, cval)
     return cval
 
@@ -557,8 +565,6 @@ def emit_jaxpr(env: Environment, cursor: Cursor, jaxpr: Jaxpr, in_vals: list[CVa
         for iv in eqn.invars:
             if isinstance(iv, Var):
                 env.consumers.setdefault(iv, []).append(eqn)
-        for ov in eqn.outvars:
-            env.producers[ov] = eqn
     for ov in jaxpr.outvars:
         if isinstance(ov, Var):
             env.consumers.setdefault(ov, []).append(None)

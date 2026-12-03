@@ -26,19 +26,16 @@ from palladium.stablehlo.graph import (
     VariadicReduce,
     _attributes,
     _convolution,
+    is_complex,
     printed_elements,
+    transposed,
 )
 from palladium.stablehlo.program import UnsupportedProgram
 
-__all__ = ["is_complex", "lower", "partwise"]
+__all__ = ["lower", "partwise"]
 
 F32 = np.dtype(np.float32)
 BOOL = np.dtype(np.bool_)
-
-
-def is_complex(value: ir.Value) -> bool:
-    """Whether an IR value is a tensor of complex elements."""
-    return "complex<" in str(value.type)
 
 
 # --------------------------------------------------------------------------
@@ -389,7 +386,7 @@ def _transform(z: Node, axis: int, inverse: bool) -> Node:
     last = axis == rank - 1
     if not last:
         perm = [d for d in range(rank) if d != axis] + [axis, rank]
-        z = _op("transpose", [z], tuple(z.shape[d] for d in perm), perm=perm)
+        z = transposed(z, perm)
     if inverse:
         z = _conj(z)
     z = _power_of_two(z) if n & (n - 1) == 0 else _bluestein(z)
@@ -397,7 +394,7 @@ def _transform(z: Node, axis: int, inverse: bool) -> Node:
         z = _scaled(_conj(z), 1.0 / n)
     if not last:
         back = [perm.index(d) for d in range(rank + 1)]
-        z = _op("transpose", [z], tuple(z.shape[d] for d in back), perm=back)
+        z = transposed(z, back)
     return z
 
 
@@ -495,7 +492,7 @@ def _reduced_product(x: Node, initial: Node, dims: list[int], shape: tuple[int, 
 def partwise(op, operands: list[Node], shape: tuple[int, ...], build) -> Node:
     """The complex result of an op that treats real and imaginary parts
     alike: `build(operands, shape)` of each part, paired."""
-    flags = [is_complex(v) for v in op.operands]
+    flags = [is_complex(v.type) for v in op.operands]
     parts = [
         build(
             [_take(x, len(x.shape) - 1, k) if flag else x for x, flag in zip(operands, flags)],
@@ -513,7 +510,7 @@ def lower(op, operands: list[Node], dtype: np.dtype, shape: tuple[int, ...]) -> 
     pairs; `dtype` and `shape` are those of the result's node."""
     name = op.operation.name
     short = name.removeprefix("stablehlo.")
-    flags = [is_complex(v) for v in op.operands]
+    flags = [is_complex(v.type) for v in op.operands]
     if short == "constant":
         return _constant(op, shape)
     if short == "fft":
@@ -542,7 +539,7 @@ def lower(op, operands: list[Node], dtype: np.dtype, shape: tuple[int, ...]) -> 
         return _op("and", [real, imag], real.shape, BOOL)
     if short == "convert":
         [x] = operands
-        if flags[0] and is_complex(op.result):
+        if flags[0] and is_complex(op.result.type):
             return x
         if flags[0]:
             return _op("convert", [_real(x)], shape, dtype)

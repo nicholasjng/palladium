@@ -103,8 +103,8 @@ class CompilerParams(pl.CompilerParams):
         return normalize_threadgroup(self.threadgroup)
 
 
-def lowering_options(params: Mapping[str, Any], platform: str) -> CompilerParams:
-    """A `pallas_call`'s Palladium options, or the defaults, when lowering for `platform`.
+def lowering_options(params: Mapping[str, Any]) -> CompilerParams:
+    """A `pallas_call`'s Palladium options, or the defaults.
 
     Another backend's parameters, such as Mosaic's, give the defaults: a kernel
     written for it should lower here unchanged, and what its options tune does not

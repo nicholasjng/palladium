@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
-from kernels import lv_kernel
+from lotka_volterra import lv_kernel
 
 import palladium
 
