@@ -85,8 +85,8 @@ example) for the backward pass instead of returning them.
 
 ## JAX transformations
 
-metal_call supports jax.jit and jax.vmap. A vmapped call handles the batch
-in one FFI call; nested batch levels dispatch one element at a time. Put a
+metal_call supports jax.jit and jax.vmap. A vmapped call dispatches one
+batch element at a time (`jax.ffi`'s sequential batching). Put a
 batch axis in the Pallas grid when possible. A kernel that advances a state
 over many dispatches is an ordinary `lax.fori_loop` or `lax.scan` around the
 call under `jax.jit`.

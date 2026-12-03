@@ -480,8 +480,8 @@ where that selection is itself.
 `palladium.ffi.pallas_lowering` to the same typed-FFI custom call,
 `palladium_dispatch`, that `metal_call` and `plmtl.kernel` emit on every
 platform. Its `mhlo.backend_config` carries the MSL, function name, thread
-grid, threadgroup, math mode, and the `batch_size` and `elem_strides` of
-`metal_call`'s vmap rule. The compiler turns the call into one launch per
+grid, threadgroup, math mode, and a `batch_size` and `elem_strides`, which
+`metal_call` sets to one element. The compiler turns the call into one launch per
 batch element. An aliased result starts as a copy of its input, so elements
 the kernel does not write keep the input's values. Other custom-call
 targets and non-row-major layouts are rejected.
