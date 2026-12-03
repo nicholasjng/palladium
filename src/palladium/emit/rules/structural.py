@@ -124,8 +124,6 @@ def _rule_dynamic_slice(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None
     sizes = tuple(int(s) for s in eqn.params["slice_sizes"])
     if len(starts) != len(src.shape) or sizes != dst.shape:
         raise EmitError("dynamic_slice needs one start index per operand dimension")
-    if src.transposed:
-        raise EmitError("dynamic_slice of a lazily transposed value is unsupported")
     origins = []
     for d, (start, size) in enumerate(zip(starts, sizes, strict=True)):
         origin = cursor.fresh("_start")

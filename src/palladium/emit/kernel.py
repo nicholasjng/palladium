@@ -120,9 +120,7 @@ def _assemble(
         scratch_op = f"{ctype} scratch{k}"
         scratch_op += f"[{size}];" if shape else ";"
         cursor.emit(scratch_op)
-        scratch_vals.append(
-            CVal(expr=f"scratch{k}", shape=shape, ctype=ctype, readonly=False, align=0)
-        )
+        scratch_vals.append(CVal(expr=f"scratch{k}", shape=shape, ctype=ctype, readonly=False))
     for axis in spec.sequential:
         cursor.emit(f"for (uint _seq{axis} = 0; _seq{axis} < {spec.grid[axis]}; ++_seq{axis}) {{")
     ref_vals: list[CVal] = []
@@ -144,13 +142,9 @@ def _assemble(
         pids = [CVal(f"(int){env.pids[d]}", (), "int") for d in range(coordinates)]
         pids += ref_vals[: len(info.index_map_jaxpr.jaxpr.invars) - coordinates]
         origins = emit_jaxpr(env, cursor, info.index_map_jaxpr.jaxpr, pids)
-        # The provable multiple of every block origin: the offset itself when
-        # the index map is constant, the common divisor of the steps otherwise.
         if all(origin.expr.lstrip("-").isdigit() for origin in origins):
-            align = sum(int(origin.expr) * step for origin, step in zip(origins, steps))
-            offset = str(align)
+            offset = str(sum(int(origin.expr) * step for origin, step in zip(origins, steps)))
         else:
-            align = math.gcd(*steps)
             offset = flat_index(zip((origin.expr for origin in origins), steps, strict=True))
         if offset == "0":
             ptr = f"arg{k}"
@@ -188,7 +182,6 @@ def _assemble(
                 ctype=ctype,
                 space="device",
                 readonly=k < n_in and k not in aliased_inputs,
-                align=align,
                 index_map=index_map,
                 valid=valid,
             )

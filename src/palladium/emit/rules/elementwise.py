@@ -68,7 +68,7 @@ def _fuses_into_consumer(env: Environment, var, shape: tuple[int, ...], ops: lis
     name = consumer.primitive.name
     if name in _FLAT_READERS:
         # These read each input element once, by flat index.
-        return bool(shape) and all(op.shape in ((), shape) and not op.transposed for op in ops)
+        return bool(shape) and all(op.shape in ((), shape) for op in ops)
     if not lowers_elementwise(consumer):
         return False
     consumer_shape = tuple(int(d) for d in shaped(consumer.outvars[0].aval).shape)
@@ -87,7 +87,7 @@ def _fuses_into_consumer(env: Environment, var, shape: tuple[int, ...], ops: lis
     field = "{" + PRIMITIVE_INVARS[consumer.invars.index(var)] + "}"
     if template.count(field) != 1:
         return False
-    return all(op.shape in ((), shape) and not op.transposed for op in ops)
+    return all(op.shape in ((), shape) for op in ops)
 
 
 def _template(cursor: Cursor, eqn: JaxprEqn, opname: str, ops: list[CVal], ctype: str) -> str:
