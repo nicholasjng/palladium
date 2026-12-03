@@ -53,16 +53,9 @@ ELEMENTWISE = {
 }
 
 
-# The Pallas emitter's types, and those only this compiler handles: adding
-# them there would broaden the type contract of Pallas kernels.
-_CTYPES = CTYPES | {
-    np.dtype(np.int64): "long",
-    np.dtype(np.uint64): "ulong",
-    np.dtype(np.int8): "char",
-    np.dtype(np.uint8): "uchar",
-    np.dtype(np.int16): "short",
-    np.dtype(np.uint16): "ushort",
-}
+# The Pallas emitter's types, and the 64-bit integers only this compiler
+# handles: adding them there would broaden the type contract of Pallas kernels.
+_CTYPES = CTYPES | {np.dtype(np.int64): "long", np.dtype(np.uint64): "ulong"}
 
 
 # 8- and 16-bit integers: the 32-bit type they compute in, their unsigned and

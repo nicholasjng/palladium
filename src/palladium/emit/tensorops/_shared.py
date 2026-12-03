@@ -5,7 +5,8 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from jax.extend.core import Jaxpr, JaxprEqn, Literal, Var, subjaxprs
+from jax._src.jaxpr_util import all_eqns
+from jax.extend.core import Jaxpr, JaxprEqn, Literal, Var
 
 from palladium.emit.core import Cursor
 from palladium.errors import EmitError
@@ -190,9 +191,7 @@ def _unsqueezed(block_shape: tuple[int | None, ...]) -> tuple[int, ...]:
 
 def _contains(jaxpr: Jaxpr, primitive: str) -> bool:
     """Whether a jaxpr stages `primitive`, including in nested control flow."""
-    return any(eqn.primitive.name == primitive for eqn in jaxpr.eqns) or any(
-        _contains(child, primitive) for child in subjaxprs(jaxpr)
-    )
+    return any(eqn.primitive.name == primitive for _, eqn in all_eqns(jaxpr))
 
 
 _WIDTH_MARKER = re.compile(r"// palladium: threadgroup width (\d+)")

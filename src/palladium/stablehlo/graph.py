@@ -368,12 +368,9 @@ def printed_elements(op, dtype: np.dtype) -> np.ndarray:
     body = text[text.index("dense<") + 6 : text.rindex("> :")]
     if body.startswith('"0x'):
         return np.frombuffer(bytes.fromhex(body[3:-1]), dtype)
-    bits = np.dtype(f">u{dtype.itemsize}")
     return np.array(
         [
-            np.frombuffer(bytes.fromhex(token[2:].zfill(2 * dtype.itemsize)), bits)[0]
-            .astype(bits.newbyteorder("="))
-            .view(dtype)
+            np.array(int(token, 16), f"u{dtype.itemsize}").view(dtype)
             if token.startswith("0x")
             else float(token)
             for token in _PRINTED_NUMBER.findall(body)
@@ -526,7 +523,15 @@ def _attributes(op) -> dict:
             # An algorithm names the least precision the product may run at.
             # The GEMM runs at the operands' own and accumulates in float32,
             # which serves every preset of 16- and 32-bit floats.
-            types = set(re.findall(r"_type = (\w+)", str(a["algorithm"])))
+            algorithm = stablehlo.DotAlgorithm(a["algorithm"])
+            types = {
+                str(t)
+                for t in (
+                    algorithm.lhs_precision_type,
+                    algorithm.rhs_precision_type,
+                    algorithm.accumulation_type,
+                )
+            }
             if not types <= {"f16", "bf16", "f32", "tf32"}:
                 raise UnsupportedProgram(
                     f"metal: stablehlo.dot_general algorithms on {sorted(types)} are not supported"
