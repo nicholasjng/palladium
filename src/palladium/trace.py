@@ -38,22 +38,17 @@ __all__ = [
 
 @dataclasses.dataclass(frozen=True)
 class ScratchInfo:
-    """Describe an uninitialized scratch buffer private to one Pallas program.
+    """A scratch buffer of one Pallas program, uninitialized at its start.
 
     Attributes
     ----------
     shape : tuple of int
-        Logical buffer dimensions; () denotes scalar scratch.
+        Buffer shape; () is a scalar.
     dtype : numpy.dtype
-        Element dtype, which must be supported by the selected emitter.
-    space : str, optional
-        "thread" (default) for storage private to each program, or "threadgroup" for
-        `plmtl.THREADGROUP` tiles shared by a mesh program's threads.
-
-    Notes
-    -----
-    Scratch has no caller-owned array and must be written before it is read. The primitive
-    emitter allocates it in thread-local storage.
+        Element type.
+    space : {"thread", "threadgroup"}, optional
+        "thread" (default) is private to the program. "threadgroup" is a
+        `plmtl.THREADGROUP` tile shared by the threads of a mesh program.
     """
 
     shape: tuple[int, ...]
@@ -63,28 +58,24 @@ class ScratchInfo:
 
 @dataclasses.dataclass(frozen=True)
 class BlockInfo:
-    """Describe the logical tile and physical array layout of one kernel operand.
+    """The block a kernel sees of one operand, and the array behind it.
 
     Attributes
     ----------
     block_shape : tuple of int
-        Kernel-visible shape with squeezed axes removed; () denotes a scalar block.
+        Shape the kernel sees, squeezed axes removed; () is a scalar.
     array_shape : tuple of int
-        Full backing array shape in row-major order.
+        Shape of the whole array.
     dtype : numpy.dtype
-        Shared element dtype of the block and backing array.
+        Element type.
     index_map_jaxpr : ClosedJaxpr
-        Staged map from grid coordinates to block indices, measured in blocks rather
-        than elements.
+        Map from grid indices to block indices, in blocks, not elements.
     full_block_shape : tuple of int or None
-        Block dimensions in original array-axis order. None marks a squeezed axis, which
-        occupies one physical element.
+        Block size per array axis; None marks a squeezed axis of one element.
 
     Notes
     -----
-    Partial edge tiles and strided blocks retain the backing array shape so emission can
-    guard loads and stores. Only blocked and squeezed Pallas dimensions are normalized by
-    tracing.
+    Blocks may overhang the array's edge; emission guards those loads and stores.
     """
 
     block_shape: tuple[int, ...]
@@ -97,42 +88,34 @@ class BlockInfo:
 
 @dataclasses.dataclass(frozen=True)
 class KernelSpec:
-    """Hold the backend-independent kernel body and layout metadata consumed by emission.
+    """A traced Pallas kernel: its body and the layout of its operands.
+
+    Build one with ``trace``, which validates layouts, aliases and writes; the
+    dataclass does not.
 
     Attributes
     ----------
     name : str
-        Kernel name used as the default MSL function identifier.
+        Kernel name, the default MSL function name.
     jaxpr : Jaxpr
-        Stateful kernel body with Ref operands in input, output, then scratch order.
+        Kernel body over Refs: inputs, then outputs, then scratch.
     grid : tuple of int
-        Static program grid; tracing normalizes a gridless call to (1,). Metal emission
-        supports at most three axes.
-    inputs : tuple of BlockInfo
-        Input operands in jaxpr order.
-    outputs : tuple of BlockInfo
-        Output operands in jaxpr order.
+        Program grid, (1,) for a call without one. Metal runs at most three axes.
+    inputs, outputs : tuple of BlockInfo
+        Operands in jaxpr order.
     scratch : tuple of ScratchInfo
-        Per-program scratch operands, after inputs and outputs.
-    aliases : tuple of tuple of int, optional
-        Validated (input index, output index) pairs sharing a buffer. Defaults to no
-        aliases.
+        Scratch buffers of each program.
+    aliases : tuple of (int, int), optional
+        (input, output) index pairs sharing a buffer.
     simdgroups : int or None, optional
-        SIMD groups per threadgroup for a `pl.kernel` over a `plmtl.Mesh`, whose programs
-        are threadgroups over whole arrays; None for a `pallas_call`.
+        SIMD groups per threadgroup of a `pl.kernel` over a `plmtl.Mesh`; None
+        for a ``pallas_call``.
     sequential : tuple of int, optional
-        Grid axes whose programs run in order inside one thread, with scratch kept
-        between them, instead of as parallel threads. Empty by default.
+        Grid axes whose programs run in order in one thread, keeping scratch
+        between them.
     prefetch : int, optional
-        How many leading inputs are the scalar operands of a
-        ``PrefetchScalarGridSpec``: whole arrays that the kernel reads and that the
-        index maps of the other operands take after the grid indices. Default 0.
-
-    Notes
-    -----
-    Prefer ``trace`` to constructing this record directly: the dataclass itself does not
-    validate layouts, aliases, or write safety. Alias validation requires identical layouts
-    and input reads before output writes.
+        Number of leading inputs that are scalar-prefetch operands: whole arrays
+        that the index maps of the other operands take after the grid indices.
     """
 
     name: str
@@ -389,33 +372,32 @@ def _calls_program_id(jaxpr: Jaxpr, axis: int) -> bool:
 
 
 def trace(pallas_fn: Callable, *example_args) -> KernelSpec:
-    """Extract one Pallas kernel specification using only input shapes and dtypes.
+    """Extract the kernel specification of a Pallas call.
 
     Parameters
     ----------
     pallas_fn : callable
-        Callable returned by ``pl.pallas_call``, or a wrapper containing exactly one
-        such call. JIT wrappers are traversed.
+        The result of ``pl.pallas_call``, or a function containing exactly one
+        such call, possibly under ``jax.jit``.
     *example_args : array-like or jax.ShapeDtypeStruct
-        Inputs fixing shapes and dtypes; no input data is read or dispatched.
+        Inputs; only shapes and dtypes are read.
 
     Returns
     -------
     KernelSpec
-        Kernel jaxpr, normalized grid, operand layouts, scratch, and validated aliases.
+        Kernel body, grid, operand layouts, scratch and aliases.
 
     Raises
     ------
     TraceError
-        No call or multiple calls are found, or the kernel uses scalar prefetch,
-        unsupported block dimensions, foreign effects, invalid aliases, provably
-        colliding writes, or a name that is not an identifier.
+        There is not exactly one call, or it has unsupported block dimensions,
+        foreign effects, invalid aliases, colliding writes, or a name that is not
+        an identifier.
 
     Notes
     -----
-    Only JIT wrappers are searched for calls; arbitrary nested control-flow wrappers are not
-    traversed. Write checks reject obvious collisions but do not prove index-map
-    injectivity. This adapter reads private Pallas metadata, which changes between JAX
+    The write check rejects obvious collisions; it does not prove that index maps
+    are injective. Reads private Pallas metadata, which changes between JAX
     releases.
     """
     closed = jax.make_jaxpr(pallas_fn)(*example_args)

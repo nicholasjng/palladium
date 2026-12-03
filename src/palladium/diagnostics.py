@@ -22,33 +22,30 @@ __all__ = ["KernelDiagnostics", "explain_spec", "log_compile"]
 
 @dataclasses.dataclass(frozen=True)
 class KernelDiagnostics:
-    """Describe the launch and declared storage of an emitted kernel.
+    """Launch geometry and declared storage of an emitted kernel.
 
     Attributes
     ----------
     name : str
         MSL function name.
     grid : tuple of int
-        Metal thread grid padded to x, y, z; cooperative grids include group scaling.
+        Metal thread grid as (x, y, z).
     threadgroup : tuple of int or None
-        Fixed group dimensions, or None for runtime selection.
+        Threadgroup dimensions; None when the runtime chooses.
     msl_lines : int
-        Line count of the complete emitted source.
+        Lines of emitted source.
     thread_bytes : int, optional
-        Declared thread-local bytes per program, default zero. Metal does not publish a
-        corresponding stack ceiling.
+        Thread-local bytes declared per program.
     threadgroup_bytes : int, optional
-        Declared shared bytes per cooperative group, default zero.
+        Shared bytes declared per threadgroup.
     threadgroup_limit : int or None, optional
-        Device shared-memory limit, or None when unavailable.
+        The device's threadgroup memory limit; None when unknown.
     cooperative : bool, optional
-        Whether one threadgroup executes each program, default False.
+        Whether a threadgroup runs each program.
 
     Notes
     -----
-    Byte counts describe emitted declarations and are not liveness-aware. Compiler register
-    allocation and temporary storage may differ; a missing device limit does not imply
-    unlimited resources.
+    Byte counts are declarations, not what the Metal compiler allocates.
     """
 
     name: str

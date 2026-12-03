@@ -51,43 +51,38 @@ except _metadata.PackageNotFoundError:  # pragma: no cover - source tree without
 
 
 def debug_msl(kernel: Callable, *example_args, **pallas_kwargs) -> str:
-    """Return the Metal source for a Pallas kernel specialized to example inputs.
+    """Return the Metal source of a Pallas kernel for example inputs.
+
+    Traces and emits only: nothing is compiled or dispatched.
 
     Parameters
     ----------
     kernel : callable
-        Pallas kernel operating on input and output Refs.
+        Pallas kernel over input and output Refs.
     *example_args : array-like or jax.ShapeDtypeStruct
-        Input shapes and dtypes used for tracing; array contents are not read.
-    **pallas_kwargs : dict
-        Keywords for ``pl.pallas_call``, including required ``out_shape`` and optional
-        grid, BlockSpecs, scratch, aliases, and ``CompilerParams``.
+        Inputs; only shapes and dtypes are read.
+    **pallas_kwargs
+        Keywords of ``pl.pallas_call``: ``out_shape`` (required), grid, BlockSpecs,
+        scratch, aliases, ``compiler_params``.
 
     Returns
     -------
     str
-        Complete MSL source; emission does not compile or dispatch the kernel.
+        Complete MSL source.
 
     Raises
     ------
     TraceError
-        The Pallas call has unsupported structure, effects, aliases, or provably
-        colliding writes.
+        The call has unsupported structure, effects or aliases, or colliding writes.
     EmitError
-        The kernel uses unsupported shapes, addressing, effects, or primitive
-        parameters.
+        The kernel uses unsupported shapes, addressing or primitive parameters.
     UnsupportedPrimitiveError
-        A staged primitive has no registered lowering rule.
-
-    Notes
-    -----
-    This helper traces and emits only. It does not validate backend-specific launch options
-    or compile Metal source. Captured arrays must be passed as kernel operands.
+        A primitive has no lowering rule.
 
     See Also
     --------
-    trace : Extract a reusable kernel specification.
-    emit_msl : Emit source from an existing specification.
+    trace : Extract the kernel specification.
+    emit_msl : Emit source from a specification.
     """
     import jax.experimental.pallas as pl
 

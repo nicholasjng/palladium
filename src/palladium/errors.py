@@ -16,29 +16,34 @@ __all__ = [
 
 
 class PalladiumError(Exception):
-    """Base of Palladium's tracing, emission, and dispatch validation failures."""
+    """Base class of Palladium's errors."""
 
 
 class TraceError(PalladiumError, ValueError):
-    """A Pallas call cannot be normalized into a kernel specification: unsupported call
-    structure, effects, block dimensions, invalid aliases, or an obvious write race."""
+    """A Pallas call cannot become a kernel specification.
+
+    Raised for unsupported call structure, effects or block dimensions, invalid
+    aliases, and colliding writes.
+    """
 
 
 class EmitError(PalladiumError):
-    """A kernel construct cannot be emitted as valid Metal source: an unsupported
-    primitive case, shape, addressing mode, or resource limit."""
+    """A kernel cannot be emitted as Metal source.
+
+    Raised for an unsupported primitive parameter, shape or addressing mode, and
+    for exceeded resource limits.
+    """
 
 
 class UnsupportedPrimitiveError(EmitError, NotImplementedError):
-    """A staged JAX primitive has no registered MSL lowering.
+    """A JAX primitive has no MSL lowering rule.
 
-    Unsupported parameter combinations of an existing rule raise EmitError instead.
-    Emitter extensions can register a rule with ``palladium.emit.core.rule``.
+    An unsupported parameter of an existing rule raises ``EmitError`` instead.
 
     Attributes
     ----------
     primitive : str or None
-        The missing primitive's name, to inspect without parsing the message.
+        Name of the missing primitive.
     """
 
     def __init__(self, *args: object, primitive: str | None = None) -> None:
@@ -47,5 +52,7 @@ class UnsupportedPrimitiveError(EmitError, NotImplementedError):
 
 
 class DispatchError(PalladiumError, TypeError):
-    """An input dtype is unsupported by the CPU-to-Metal callable. Metal compilation
-    and dispatch failures are reported by the runtime instead."""
+    """An input dtype is unsupported by ``metal_call``.
+
+    Metal compilation and dispatch failures are raised by the runtime instead.
+    """

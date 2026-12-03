@@ -232,51 +232,46 @@ def emit_msl(
     dot_general: str = "auto",
     program: str = "thread",
 ) -> str:
-    """Generate a complete Metal kernel from a traced Pallas specification.
+    """Generate the Metal kernel of a traced Pallas specification.
 
     Parameters
     ----------
     spec : KernelSpec
-        Traced Pallas kernel, including operand layouts, scratch buffers, and grid.
-    kernel_name : str or None, optional
-        MSL function name override; None uses ``spec.name``. The name must be a valid
-        MSL identifier.
+        Traced kernel.
+    kernel_name : str, optional
+        MSL function name, a valid identifier. Defaults to ``spec.name``.
     dot_general : {"auto", "default", "tensorops", "simdgroup"}, optional
-        Use cooperative TensorOps when recognized, force primitive emission, require
-        TensorOps, or require them with `simdgroup_matrix` matmuls,
-        respectively. The default is "auto", which also prefers `simdgroup_matrix`
-        on M1 to M4 GPUs (Apple families 7 to 9), where it is faster than
-        `matmul2d`.
+        How dots lower. "auto" (default) uses a cooperative lowering where one is
+        recognized, with `simdgroup_matrix` on M1 to M4 GPUs, and primitive
+        emission otherwise. "default" forces primitive emission. "tensorops"
+        requires the cooperative lowering, "simdgroup" requires it with
+        `simdgroup_matrix` matmuls.
     program : {"thread", "threadgroup"}, optional
-        "thread" (default) runs each Pallas program as one Metal thread, or
-        one threadgroup when a dot lowers cooperatively. "threadgroup" runs
-        each program as one threadgroup of rows (`emit/threadgroup.py`);
-        kernels it cannot lower raise EmitError.
+        "thread" (default) runs each program as one Metal thread, or as one
+        threadgroup when a dot lowers cooperatively. "threadgroup" runs each
+        program as one threadgroup of rows.
 
     Returns
     -------
     str
-        Complete MSL source; emission does not compile or dispatch the kernel.
+        Complete MSL source. Nothing is compiled.
 
     Raises
     ------
     EmitError
-        The kernel uses unsupported shapes, addressing, effects, or primitive
-        parameters.
+        The kernel uses unsupported shapes, addressing or primitive parameters,
+        or a required lowering does not apply.
     UnsupportedPrimitiveError
-        A staged primitive has no registered lowering rule.
+        A primitive has no lowering rule.
     ValueError
-        The dot policy is unknown.
-
-    Notes
-    -----
-    Primitive emission maps one Metal thread to each program. Recognized TensorOps kernels
-    map one threadgroup to each program; launch them with the matching geometry. "auto"
-    falls back when cooperative recognition raises EmitError, while "tensorops" propagates
-    that error for kernels containing dots. No device compilation occurs.
+        `dot_general` is unknown.
 
     See Also
     --------
-    emit_msl_stats : Return source together with declared storage estimates.
+    emit_msl_stats : The source with its declared storage.
+
+    Notes
+    -----
+    A cooperative kernel must be launched with the threadgroup it was emitted for.
     """
     return emit_msl_stats(spec, kernel_name, dot_general=dot_general, program=program)[0]
