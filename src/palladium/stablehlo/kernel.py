@@ -789,7 +789,7 @@ class Kernel:
         """A bitcast between element widths: the last dimension of the
         narrower side holds the parts of each wider element, lowest first."""
         [x] = node.operands
-        unsigned = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}
+        unsigned = {n: ctype_of(np.dtype(f"u{n}")) for n in (1, 2, 4, 8)}
         if np.bool_ in (node.dtype, x.dtype):
             raise UnsupportedProgram("metal: shape-changing stablehlo.bitcast_convert of booleans")
         ctype, wide, narrow = ctype_of(node.dtype), node.dtype.itemsize, x.dtype.itemsize
@@ -876,7 +876,7 @@ class Kernel:
             )
         ctype = ctype_of(node.dtype)
         acc_type = accumulator(ctype)
-        operator = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<"}[a["direction"]]
+        operator = COMPARISONS[a["direction"]]
         acc = self.temporary()
         self.lines.append(f"{acc_type} {acc} = {acc_type}({self.value(init, ())});")
         for choice in itertools.product(*(range(c) for c in candidates)):

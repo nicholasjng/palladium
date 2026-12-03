@@ -180,11 +180,9 @@ HELPERS: dict[str, tuple[str, str]] = {
     ),
 }
 
-# Metal's tanh, sinh, asinh, and atanh lose relative accuracy below
-# |x| ~ 1e-3 in every math mode (tanh(1e-8) returns 0), and their precise::
-# forms cost more than twice as much. Below 0.01, two series terms are exact to ~1e-9.
+# Metal's sinh, asinh, and atanh lose relative accuracy below |x| ~ 1e-3 in
+# every math mode. Below 0.01, two series terms are exact to ~1e-9.
 _SMALL_ARGUMENT = {
-    "tanh": ("pd_tanh", "1.0f / -3.0f"),
     "sinh": ("pd_sinh", "1.0f / 6.0f"),
     "asinh": ("pd_asinh", "1.0f / -6.0f"),
     "atanh": ("pd_atanh", "1.0f / 3.0f"),

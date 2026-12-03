@@ -108,53 +108,22 @@ def _per_parameter(trainable, recipe: Recipe):
     ``Hiera.get_layer_id``: block ``i`` of ``n`` is scaled by
     ``decay ** (n - i)``, the patch embedding by ``decay ** (n + 1)``, and the
     position embeddings and the neck not at all."""
-    trunk = trainable["trunk"]
-    n = len(trunk["blocks"])
+    n = len(trainable["trunk"]["blocks"])
     decay, wd = recipe.layer_decay, recipe.weight_decay
 
-    def affine(p, scale, norm=False):
-        return (
-            {"weight": scale, "bias": scale},
-            {"weight": 0.0 if norm else wd, "bias": 0.0},
-        )
+    def scale(path, _):
+        keys = [getattr(k, "key", getattr(k, "idx", None)) for k in path]
+        if keys[:2] == ["trunk", "blocks"]:
+            return decay ** (n - keys[2])
+        return decay ** (n + 1) if keys[:2] == ["trunk", "patch_embed"] else 1.0
 
-    def block(p, scale):
-        scales, decays = {}, {}
-        for name, value in p.items():
-            if name == "attn":
-                parts = {k: affine(v, scale) for k, v in value.items()}
-                scales[name] = {k: s for k, (s, _) in parts.items()}
-                decays[name] = {k: d for k, (_, d) in parts.items()}
-            elif name == "mlp":
-                parts = [affine(v, scale) for v in value]
-                scales[name] = [s for s, _ in parts]
-                decays[name] = [d for _, d in parts]
-            else:
-                scales[name], decays[name] = affine(value, scale, norm=name.startswith("norm"))
-        return scales, decays
+    def weight_decay(path, _):
+        keys = [getattr(k, "key", getattr(k, "idx", None)) for k in path]
+        normalization = any(isinstance(k, str) and k.startswith("norm") for k in keys)
+        return 0.0 if keys[-1] == "bias" or normalization else wd
 
-    blocks = [block(p, decay ** (n - i)) for i, p in enumerate(trunk["blocks"])]
-    patch = affine(trunk["patch_embed"], decay ** (n + 1))
-    neck = [affine(p, 1.0) for p in trainable["neck"]]
-    scales = {
-        "trunk": {
-            "pos_embed": 1.0,
-            "pos_embed_window": 1.0,
-            "patch_embed": patch[0],
-            "blocks": [s for s, _ in blocks],
-        },
-        "neck": [s for s, _ in neck],
-    }
-    decays = {
-        "trunk": {
-            "pos_embed": wd,
-            "pos_embed_window": wd,
-            "patch_embed": patch[1],
-            "blocks": [d for _, d in blocks],
-        },
-        "neck": [d for _, d in neck],
-    }
-    return scales, decays
+    with_path = jax.tree_util.tree_map_with_path
+    return with_path(scale, trainable), with_path(weight_decay, trainable)
 
 
 def optimizer_init(trainable):
@@ -197,9 +166,8 @@ def sample_click(key, targets, predictions):
 
 def _tile_losses(logits, targets):
     """Per-tile mean cross-entropy and dice loss of (B, H, W) logits."""
-    softplus = jnp.maximum(logits, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(logits)))
-    cross_entropy = jnp.mean(softplus - logits * targets, axis=(1, 2))
-    probs = 0.5 * (jnp.tanh(0.5 * logits) + 1.0)
+    cross_entropy = jnp.mean(jax.nn.softplus(logits) - logits * targets, axis=(1, 2))
+    probs = jax.nn.sigmoid(logits)
     numerator = 2.0 * jnp.sum(probs * targets, axis=(1, 2))
     denominator = jnp.sum(probs, axis=(1, 2)) + jnp.sum(targets, axis=(1, 2))
     return cross_entropy, 1.0 - (numerator + 1.0) / (denominator + 1.0)
@@ -251,8 +219,7 @@ def production_loss(trainable, frozen, config: Sam2Config, recipe: Recipe, key, 
         loss_mask += jnp.mean(cross_entropy * has_object)
         loss_dice += jnp.mean(dice * has_object)
         # Cross-entropy against "present": softplus(-x).
-        x = object_score[:, 0]
-        loss_class += jnp.mean(jnp.maximum(-x, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(x))))
+        loss_class += jnp.mean(jax.nn.softplus(-object_score[:, 0]))
         if step == 0:
             empty = recipe.empty_mask_weight * jnp.mean(cross_entropy * (1.0 - has_object))
             loss_mask += empty

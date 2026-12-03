@@ -13,6 +13,7 @@ from typing import Any
 import jax
 import jax.experimental.pallas as pl
 import numpy as np
+from jax._src.jaxpr_util import all_eqns
 from jax._src.pallas import core as pallas_core  # get_grid_mapping has no public name
 from jax.extend.core import (
     ClosedJaxpr,
@@ -21,7 +22,6 @@ from jax.extend.core import (
     Literal,
     Var,
     jaxprs_in_params,
-    subjaxprs,
 )
 
 from palladium import effects
@@ -367,8 +367,9 @@ def _validate_parallel_writes(
 def _calls_program_id(jaxpr: Jaxpr, axis: int) -> bool:
     """Find a program_id call for an axis in this jaxpr or any nested region."""
     return any(
-        eqn.primitive.name == "program_id" and eqn.params["axis"] == axis for eqn in jaxpr.eqns
-    ) or any(_calls_program_id(child, axis) for child in subjaxprs(jaxpr))
+        eqn.primitive.name == "program_id" and eqn.params["axis"] == axis
+        for _, eqn in all_eqns(jaxpr)
+    )
 
 
 def trace(pallas_fn: Callable, *example_args) -> KernelSpec:
