@@ -184,9 +184,8 @@ def _batched(function: Callable, cores: Sequence[int], *arrays: np.ndarray) -> l
 
 def _cholesky(ctx, x):
     def function(a):
-        # Only the lower triangle is read, and a matrix that is not positive
+        # numpy reads only the lower triangle; a matrix that is not positive
         # definite gives NaNs, as on other backends.
-        a = np.tril(a) + np.swapaxes(np.tril(a, -1), -1, -2)
         try:
             return [np.linalg.cholesky(a)]
         except np.linalg.LinAlgError:
@@ -203,31 +202,30 @@ def _cholesky(ctx, x):
     return emit(ctx, "cholesky", _typed(function, ctx), [x])
 
 
-def _substitute(a: np.ndarray, b: np.ndarray, lower: bool, unit: bool) -> np.ndarray:
-    """Solve a x = b for triangular `a`, a row at a time over all batches."""
-    n = a.shape[-1]
-    x = np.zeros_like(b)
-    for i in range(n) if lower else range(n - 1, -1, -1):
-        done = slice(0, i) if lower else slice(i + 1, n)
-        row = b[..., i, :] - np.einsum("...k,...kj->...j", a[..., i, done], x[..., done, :])
-        x[..., i, :] = row if unit else row / a[..., i, i, None]
-    return x
-
-
 def _triangular_solve(ctx, a, b, *, left_side, lower, transpose_a, conjugate_a, unit_diagonal):
+    import scipy.linalg
+
+    def one(a, b):
+        if conjugate_a and not transpose_a:
+            a = a.conj()
+        (trsm,) = scipy.linalg.get_blas_funcs(("trsm",), (a, b))
+        # BLAS checks nothing: a singular matrix gives infinities and NaNs.
+        x = trsm(
+            1.0,
+            a,
+            b,
+            side=not left_side,
+            lower=lower,
+            trans_a=(2 if conjugate_a else 1) if transpose_a else 0,
+            diag=unit_diagonal,
+        )
+        return (x,)
+
     def function(a, b):
-        if not left_side:
-            # x a = b is a' x' = b'.
-            a, b = np.swapaxes(a, -1, -2), np.swapaxes(b, -1, -2)
-        low = lower != (transpose_a != (not left_side))
-        if transpose_a:
-            a = np.swapaxes(a, -1, -2)
         # Under vmap, one operand may lack the other's batch dimensions.
         batch = np.broadcast_shapes(a.shape[:-2], b.shape[:-2])
         a, b = np.broadcast_to(a, batch + a.shape[-2:]), np.broadcast_to(b, batch + b.shape[-2:])
-        with np.errstate(divide="ignore", invalid="ignore"):
-            x = _substitute(a, b, low, unit_diagonal)
-        return [x if left_side else np.swapaxes(x, -1, -2)]
+        return _batched(one, (2, 2), a, b)
 
     return emit(ctx, "triangular_solve", _typed(function, ctx), [a, b])
 
@@ -252,9 +250,7 @@ def _qr(ctx, x, *, pivoting, full_matrices, use_magma):
     mode = "full" if full_matrices else "economic"
 
     def one(a):
-        if not pivoting:
-            return scipy.linalg.qr(a, mode=mode, check_finite=False)
-        return scipy.linalg.qr(a, mode=mode, pivoting=True, check_finite=False)
+        return scipy.linalg.qr(a, mode=mode, pivoting=pivoting, check_finite=False)
 
     return emit(ctx, "qr", _typed(lambda a: _batched(one, (2,), a), ctx), [x])
 

@@ -1936,6 +1936,10 @@ def test_complex_functions_and_linear_algebra_match_cpu():
         assert_matches_cpu(jnp.linalg.cholesky, h, rtol=1e-4)
         assert_matches_cpu(jnp.linalg.solve, a, b, rtol=1e-4)
         assert_matches_cpu(jnp.linalg.inv, a, rtol=1e-4)
+        for transpose in (False, True):
+            solve = lambda x, y: lax.linalg.triangular_solve(
+                x, y, left_side=True, lower=True, transpose_a=transpose, conjugate_a=True)
+            assert_matches_cpu(solve, np.tril(a) + 4 * np.eye(5, dtype=np.complex64), b, rtol=1e-4)
         assert_matches_cpu(jnp.linalg.det, a, rtol=1e-4)
         assert_matches_cpu(lambda x: jnp.linalg.eigh(x)[0], h, rtol=1e-4)
         assert_matches_cpu(lambda x: jnp.linalg.svd(x, compute_uv=False), a, rtol=1e-4)
