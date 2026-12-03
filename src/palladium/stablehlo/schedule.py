@@ -661,8 +661,7 @@ class Scheduler:
             # Every other op, short reductions included, fuses into the kernels reading it.
 
     def schedule_reduce(self, node: Op) -> None:
-        """128 threads per output element; a long reduction to few outputs
-        first reduces 4096-element chunks, so it occupies the GPU."""
+        """128 threads per output element."""
         x, init = node.operands
         if (
             isinstance(x, Op)
@@ -674,31 +673,10 @@ class Scheduler:
             # what it took the mean of: compute it once, not per reader.
             self.store(x)
         self.bound([x, init])
-        size = math.prod(x.shape[d] for d in node.attributes["dims"])
-        chunks = math.ceil(size / 4096) if size > 4096 and math.prod(node.shape) < 128 else 1
-        reduction = node
-        if chunks > 1:
-            dtype = (
-                np.dtype(np.float32)
-                if node.dtype in (np.float16, ml_dtypes.bfloat16)
-                else node.dtype
-            )
-            partial = self.buffer(dtype, (*node.shape, chunks))
-            name = f"reduce_{len(self.launches)}"
-            kernel = self.new_kernel(partial.shape)
-            source = reduction_source(kernel, node, partial, name, chunks)
-            self.launch(kernel, source, name, [partial], 128)
-            reduction = Op(
-                "reduce",
-                [partial, init],
-                node.dtype,
-                node.shape,
-                {"dims": [len(node.shape)], "reducer": node.attributes["reducer"]},
-            )
         self.fresh(node)
         name = f"reduce_{len(self.launches)}"
         kernel = self.new_kernel(node.shape)
-        self.launch(kernel, reduction_source(kernel, reduction, node, name), name, [node], 128)
+        self.launch(kernel, reduction_source(kernel, node, node, name), name, [node], 128)
 
     def schedule_scatter(self, node: Op) -> None:
         """A scatter: a copy of the operand, then one thread per update
