@@ -28,7 +28,6 @@ ELEMENTWISE = {
     "maximum": "max",
     "minimum": "min",
     "power": "pow",
-    "atan2": "atan2",
     "negate": "neg",
     "abs": "abs",
     "exponential": "exp",
@@ -37,9 +36,6 @@ ELEMENTWISE = {
     "log": "log",
     "log2": "log2",
     "log_plus_one": "log1p",
-    "sine": "sin",
-    "cosine": "cos",
-    "tan": "tan",
     "tanh": "tanh",
     "sqrt": "sqrt",
     "rsqrt": "rsqrt",
@@ -118,7 +114,7 @@ def literal(value: float, ctype: str) -> str:
 # Templates palladium's scalar table lacks, by operand ctype class.
 EXTRA = {
     "sign": {
-        "float": "(isnan({a}) ? {a} : sign({a}))",
+        "float": "(isnan({a}) || {a} == 0 ? {a} : sign({a}))",
         "int": "int(({a} > 0) - ({a} < 0))",
         "uint": "uint({a} > 0u)",
     },
@@ -134,6 +130,12 @@ EXTRA = {
     "popcnt": {"int": "popcount({a})", "uint": "popcount({a})"},
     "count_leading_zeros": {"int": "clz({a})", "uint": "clz({a})"},
     "not": {"bool": "!{a}", "int": "~{a}", "uint": "~{a}"},
+    "atan2": {"float": "pd_atan2(float({a}), float({b}))"},  # needs numeric.ATAN2
+    # The plain forms reduce the argument in the operand's precision: sin of a
+    # float16 100 is off by 0.03, and of a float32 1e30 it is 0.
+    "sine": {"float": "precise::sin(float({a}))"},
+    "cosine": {"float": "precise::cos(float({a}))"},
+    "tan": {"float": "precise::tan(float({a}))"},
     "fma": {"float": "fma(float({a}), float({b}), float({c}))"},
 }
 

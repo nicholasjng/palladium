@@ -167,11 +167,14 @@ def match(node: Op, uses: Mapping[Node, int]) -> Attention | None:
         return None
     [v_head] = (d for d in range(rank) if d not in a["rhs_batch"] + a["rhs_contract"])
     queries, keys, head_dim = scores.shape[-2], scores.shape[-1], v.shape[v_head]
+    # SIMD-group matrices are 8 wide, which fits heads such as SAM2's 56; the
+    # tensor operations of GPUs with matrix accelerators take tiles of 16.
+    head_step = 8 if prefers_simdgroup_matrix() else 16
     if (
         q.shape[b["lhs_contract"][0]] != head_dim
         or queries % 32
         or keys % TILE_K
-        or head_dim % 16
+        or head_dim % head_step
         or head_dim > MAX_HEAD
         or queries * keys < MIN_SCORES
     ):

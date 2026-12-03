@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import heapq
 import math
 from collections.abc import Callable, Sequence
 from typing import Literal
@@ -92,15 +91,27 @@ class Program:
         return [step for step in self.steps if isinstance(step, Launch)]
 
 
-def share_storage(program: Program) -> Program:
-    """`program` with intermediate buffers sharing storage where their
-    lifetimes are disjoint.
+# Slots in an arena start at multiples of this: the page size, which also
+# aligns every element type.
+ARENA_ALIGNMENT = 16384
+
+
+def share_storage(program: Program, arena_limit: int = 1 << 62) -> Program:
+    """`program` with its intermediate buffers placed in shared arenas.
 
     A fresh slot that is not an output lives from the first step that binds
     it to the last. Inside a loop the host drives, the steps repeat, so a
-    slot bound anywhere in the loop lives for all of it. Slots of equal byte
-    size whose lifetimes do not overlap become one slot, which bounds the
-    memory of an execution by its widest point instead of its length.
+    slot bound anywhere in the loop lives for all of it. Each such slot gets a
+    byte range of an arena, a fresh slot of bytes that the steps bind at the
+    range's offset; ranges of slots whose lifetimes overlap are disjoint.
+    That bounds the memory of an execution by its widest point instead of its
+    length, whatever the sizes of its buffers.
+
+    Slots are placed from the largest to the smallest, each at the lowest
+    offset free during its lifetime. An arena holds at most `arena_limit`
+    bytes, the longest buffer of the device; what does not fit goes to
+    another. A slot a branch reads keeps a buffer of its own: the host reads
+    it at its start.
     """
     first: dict[int, int] = {}
     last: dict[int, int] = {}
@@ -127,38 +138,81 @@ def share_storage(program: Program) -> Program:
                     first[s], last[s] = min(begin, start), max(last[s], end)
                     changed = True
     outputs = set(program.outputs)
+    flags = {step.slot for step in program.steps if isinstance(step, Branch)}
+
+    def size(s: int) -> int:
+        return math.prod(program.slots[s].shape) * program.slots[s].dtype.itemsize
+
     shared = [
         s
-        for s in sorted(first, key=first.__getitem__)
-        if program.slots[s].kind == "fresh" and s not in outputs
+        for s in first
+        if program.slots[s].kind == "fresh" and s not in outputs and s not in flags and size(s)
     ]
-    merged: dict[int, int] = {}
-    active: list[tuple[int, int]] = []  # (last step, representative), a heap
-    free: dict[int, list[int]] = {}  # byte size to representatives
-    size = {s: math.prod(program.slots[s].shape) * program.slots[s].dtype.itemsize for s in shared}
-    for s in shared:
-        while active and active[0][0] < first[s]:
-            _, done = heapq.heappop(active)
-            free.setdefault(size[done], []).append(done)
-        representative = free[size[s]].pop() if free.get(size[s]) else s
-        merged[s] = representative
-        heapq.heappush(active, (last[s], representative))
-    if all(s == r for s, r in merged.items()):
+    if len(shared) < 2:
         return program
-    # Renumber: the slots that remain, in order.
-    kept = [s for s in range(len(program.slots)) if merged.get(s, s) == s]
+    # Largest first; equal sizes in program order, so the plan is stable.
+    shared.sort(key=lambda s: (-size(s), first[s]))
+    count = len(shared)
+    begins = np.array([first[s] for s in shared])
+    ends = np.array([last[s] for s in shared])
+    lengths = [-(-size(s) // ARENA_ALIGNMENT) * ARENA_ALIGNMENT for s in shared]
+    starts = np.zeros(count, np.int64)
+    stops = np.zeros(count, np.int64)
+    arenas = np.zeros(count, np.int64)
+    arena_sizes: list[int] = []
+    for k, length in enumerate(lengths):
+        if length > arena_limit:
+            raise UnsupportedProgram(
+                f"metal: a buffer of {length} bytes exceeds the device's limit of {arena_limit}"
+            )
+        # The slots placed so far that are alive while this one is.
+        alive = (ends[:k] >= begins[k]) & (begins[:k] <= ends[k])
+        arena = 0
+        while True:
+            taken = alive & (arenas[:k] == arena)
+            order = np.argsort(starts[:k][taken], kind="stable")
+            low, high = starts[:k][taken][order], stops[:k][taken][order]
+            # Before the first range, or after the first prefix of ranges
+            # that leaves a gap long enough.
+            offset = 0
+            if len(low) and low[0] < length:
+                reach = np.maximum.accumulate(high)
+                gaps = np.append(low[1:], np.iinfo(np.int64).max) - reach
+                offset = int(reach[np.argmax(gaps >= length)])
+            if offset + length <= arena_limit:
+                break
+            arena += 1
+        starts[k], stops[k], arenas[k] = offset, offset + length, arena
+        if arena == len(arena_sizes):
+            arena_sizes.append(0)
+        arena_sizes[arena] = max(arena_sizes[arena], offset + length)
+    # Renumber: the slots that stay, then the arenas.
+    placed = dict(zip(shared, range(count), strict=True))
+    kept = [s for s in range(len(program.slots)) if s not in placed]
     number = {s: k for k, s in enumerate(kept)}
-    renamed = {s: number[merged.get(s, s)] for s in range(len(program.slots))}
+
+    def slot_of(s: int) -> int:
+        return len(kept) + int(arenas[placed[s]]) if s in placed else number[s]
 
     def rename(step: Step) -> Step:
         if isinstance(step, Branch):
-            slot = None if step.slot is None else renamed[step.slot]
+            slot = None if step.slot is None else number[step.slot]
             return dataclasses.replace(step, slot=slot)
-        return dataclasses.replace(step, slots=tuple(renamed[s] for s in step.slots))
+        offsets = step.offsets or (0,) * len(step.slots)
+        offsets = tuple(
+            o + (int(starts[placed[s]]) if s in placed else 0)
+            for o, s in zip(offsets, step.slots, strict=True)
+        )
+        return dataclasses.replace(
+            step,
+            slots=tuple(slot_of(s) for s in step.slots),
+            offsets=offsets if any(offsets) else (),
+        )
 
     return dataclasses.replace(
         program,
-        slots=[program.slots[s] for s in kept],
+        slots=[program.slots[s] for s in kept]
+        + [Slot("fresh", np.dtype(np.uint8), (n,)) for n in arena_sizes],
         steps=[rename(step) for step in program.steps],
-        outputs=[renamed[s] for s in program.outputs],
+        outputs=[number[s] for s in program.outputs],
     )

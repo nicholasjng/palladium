@@ -175,6 +175,10 @@ def _batched(function: Callable, cores: Sequence[int], *arrays: np.ndarray) -> l
     count = int(np.prod(batch, dtype=np.int64))
     flat = [a.reshape(count, *a.shape[a.ndim - c :]) for a, c in zip(arrays, cores, strict=True)]
     results = [function(*(a[k] for a in flat)) for k in range(count)]
+    if not count:
+        # An empty batch: the shapes of the results of one operand of ones.
+        shapes = function(*(np.ones(a.shape[1:], a.dtype) for a in flat))
+        return [np.empty((*batch, *np.shape(r)), np.asarray(r).dtype) for r in shapes]
     return [np.stack(r).reshape(*batch, *r[0].shape) for r in zip(*results, strict=True)]
 
 
@@ -259,7 +263,11 @@ def _eigh(ctx, x, *, lower, sort_eigenvalues, subset_by_index, algorithm=None):
     n = ctx.avals_in[0].shape[-1]
 
     def function(a):
-        w, v = np.linalg.eigh(a, UPLO="L" if lower else "U")
+        try:
+            w, v = np.linalg.eigh(a, UPLO="L" if lower else "U")
+        except np.linalg.LinAlgError:
+            # No convergence, as for non-finite input: NaNs, as on other backends.
+            w, v = np.full(a.shape[:-1], np.nan, a.dtype), np.full_like(a, np.nan)
         if subset_by_index is not None and tuple(subset_by_index) != (0, n):
             start, end = subset_by_index
             w, v = w[..., start:end], v[..., start:end]
@@ -269,11 +277,21 @@ def _eigh(ctx, x, *, lower, sort_eigenvalues, subset_by_index, algorithm=None):
 
 
 def _svd(ctx, x, *, full_matrices, compute_uv, subset_by_index, algorithm=None):
+    def decompose(a):
+        try:
+            return np.linalg.svd(a, full_matrices=full_matrices)
+        except np.linalg.LinAlgError:
+            # No convergence, as for non-finite input: NaNs, as on other backends.
+            m, n = a.shape[-2:]
+            k = min(m, n)
+            shapes = (m, m if full_matrices else k), (k,), (n if full_matrices else k, n)
+            return [np.full((*a.shape[:-2], *shape), np.nan, a.dtype) for shape in shapes]
+
     def function(a):
         if not compute_uv:
-            s = np.linalg.svd(a, compute_uv=False)
+            s = decompose(a)[1]
             return [s if subset_by_index is None else s[..., slice(*subset_by_index)]]
-        u, s, vt = np.linalg.svd(a, full_matrices=full_matrices)
+        u, s, vt = decompose(a)
         if subset_by_index is not None:
             keep = slice(*subset_by_index)
             u, s, vt = u[..., keep], s[..., keep], vt[..., keep, :]
@@ -326,6 +344,37 @@ def _schur(ctx, x, *, compute_schur_vectors, sort_eig_vals, select_callable):
     return emit(ctx, "schur", _typed(lambda a: _batched(one, (2,), a), ctx), [x])
 
 
+def _eig(
+    ctx,
+    x,
+    *,
+    compute_left_eigenvectors,
+    compute_right_eigenvectors,
+    enable_eigvec_derivs=False,
+    implementation=None,
+    use_magma=None,
+):
+    import scipy.linalg
+
+    def one(a):
+        try:
+            if not np.isfinite(a).all():
+                raise np.linalg.LinAlgError  # LAPACK would print its own complaint
+            results = scipy.linalg.eig(
+                a,
+                left=compute_left_eigenvectors,
+                right=compute_right_eigenvectors,
+                check_finite=False,
+            )
+        except (np.linalg.LinAlgError, ValueError):
+            # No convergence, as for non-finite input: NaNs, as on other backends.
+            count = 1 + compute_left_eigenvectors + compute_right_eigenvectors
+            return [np.full(a.shape[:1], np.nan)] + [np.full(a.shape, np.nan)] * (count - 1)
+        return results if isinstance(results, tuple) else (results,)
+
+    return emit(ctx, "eig", _typed(lambda a: _batched(one, (2,), a), ctx), [x])
+
+
 def register() -> None:
     """Register the host lowering rules for the `metal` platform."""
     rules = {
@@ -338,6 +387,7 @@ def register() -> None:
         linalg.triangular_solve_p: _triangular_solve,
         linalg.lu_p: _lu,
         linalg.qr_p: _qr,
+        linalg.eig_p: _eig,
         linalg.eigh_p: _eigh,
         linalg.svd_p: _svd,
         linalg.geqrf_p: _geqrf,

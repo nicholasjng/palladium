@@ -50,6 +50,7 @@ _PJRT_TYPES = {
     np.dtype(np.float32): 11,
     np.dtype(np.float64): 12,
     np.dtype(ml_dtypes.bfloat16): 13,
+    np.dtype(np.complex64): 14,
 }
 _SLOT_KINDS = {"parameter": 0, "fresh": 1, "constant": 2}
 _UNIMPLEMENTED, _INTERNAL = 12, 13
@@ -167,7 +168,7 @@ def stats(reset: bool = False) -> dict[str, float]:
     -----
     Completion handlers record GPU time, so synchronize on the last outputs
     before reading. The pool evicts its oldest buffers to stay within a
-    quarter of the device's recommended working set, or within
+    half of the device's recommended working set, or within
     ``PALLADIUM_POOL_BYTES``.
     """
     out = _Stats()
@@ -246,7 +247,9 @@ def _host(key: int, data, count: int, message: int, capacity: int) -> int:
                 )
             output[...] = result
     except BaseException as e:  # noqa: BLE001 - an exception must not unwind into the plugin
-        text = f"metal: host call failed: {type(e).__name__}: {e}".encode()[:capacity]
+        frame = traceback.extract_tb(e.__traceback__)[-1]
+        where = f" ({Path(frame.filename).name}:{frame.lineno})"
+        text = f"metal: host call failed: {type(e).__name__}: {e}{where}".encode()[:capacity]
         ctypes.memmove(message, text + b"\0", len(text) + 1)
         return 1
     return 0

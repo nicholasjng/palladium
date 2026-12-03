@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import sys
 
+import numpy as np
 from jax.interpreters import mlir
 from jaxlib.mlir import ir
 from jaxlib.mlir.dialects import stablehlo
@@ -55,13 +56,16 @@ __all__ = [
 FRAMES_PER_OP = 32
 
 
-def compile_program(code: bytes) -> Program:
+def compile_program(code: bytes, share: bool = True) -> Program:
     """Compile a serialized StableHLO portable artifact.
 
     Parameters
     ----------
     code : bytes
         The program as PJRT_Client_Compile receives it.
+    share : bool
+        Place intermediate buffers in shared arenas (`share_storage`). False
+        keeps one slot per intermediate, with its shape, for inspection.
 
     Returns
     -------
@@ -76,6 +80,10 @@ def compile_program(code: bytes) -> Program:
     with mlir.make_ir_context() as ctx:
         module = stablehlo.deserialize_portable_artifact(ctx, code)
         main, parameters, results, effects, ops = import_graph(module)
+        signature = ir.FunctionType(ir.TypeAttr(main.attributes["function_type"]).value)
+        complex_values = [
+            ["complex<" in str(t) for t in types] for types in (signature.inputs, signature.results)
+        ]
         aliases = []
         if "arg_attrs" in main.attributes:
             for i, attrs in enumerate(ir.ArrayAttr(main.attributes["arg_attrs"])):
@@ -98,5 +106,21 @@ def compile_program(code: bytes) -> Program:
     depth = FRAMES_PER_OP * ops + 1000
     if sys.getrecursionlimit() < depth:
         sys.setrecursionlimit(depth)
-    program = share_storage(compile_graph(parameters, results, effects=effects))
+    from palladium.device import device_limits
+
+    limit = device_limits()["max_buffer_length"]
+    program = compile_graph(parameters, results, effects=effects)
+    # Complex values are pairs of floats to the kernels (see complex_numbers);
+    # to the runtime their buffers hold complex elements.
+    slots = list(program.slots)
+    complex_slots = [i for i, flag in enumerate(complex_values[0]) if flag]
+    complex_slots += [o for o, flag in zip(program.outputs, complex_values[1], strict=True) if flag]
+    for i in complex_slots:
+        if slots[i].dtype != np.complex64:
+            slots[i] = dataclasses.replace(
+                slots[i], dtype=np.dtype(np.complex64), shape=slots[i].shape[:-1]
+            )
+    program = dataclasses.replace(program, slots=slots)
+    if share:
+        program = share_storage(program, limit)
     return dataclasses.replace(program, aliases=tuple(aliases))

@@ -9,7 +9,7 @@ from collections.abc import Callable, Collection, Sequence
 
 import numpy as np
 
-from palladium.emit.numeric import FMOD, extremum_identity, format_scalar
+from palladium.emit.numeric import ATAN2, FMOD, extremum_identity, format_scalar
 from palladium.errors import EmitError
 from palladium.stablehlo.graph import (
     WINDOW_LIMIT,
@@ -485,6 +485,9 @@ class Kernel:
                 return f"{ctype}({coords[a['dim']].text})"
             case "fold_blocks" | "fold_before" | "fold_within":
                 return self._block_fold(node, coords)
+            case "materialize":
+                # Its operand, which the scheduler computes into a buffer.
+                return self.value(operands[0], coords)
             case "rng_bits":
                 return self._rng_bits(node, coords)
         if node.name == "bitcast_convert" and node.dtype.itemsize != operands[0].dtype.itemsize:
@@ -505,7 +508,11 @@ class Kernel:
                     raise UnsupportedProgram("metal: stablehlo.reduce_precision to this format")
                 wider = ctype == "float" and narrow != "float"
                 return f"{ctype}({narrow}({values[0]}))" if wider else values[0]
-            case "compare" if a["total"] and operands[0].dtype.kind == "f":
+            case "compare" if a["total"] and ctype_of(operands[0].dtype) in (
+                "float",
+                "half",
+                "bfloat",
+            ):
                 self.require(*TOTAL_ORDER)
                 ranks = [f"total_order(float({v}))" for v in values]
                 return f"({ranks[0]} {COMPARISONS[a['direction']]} {ranks[1]})"
@@ -514,13 +521,18 @@ class Kernel:
                 # to false; isnan survives every math mode.
                 if (
                     operands[0] is operands[1]
-                    and operands[0].dtype.kind == "f"
+                    and ctype_of(operands[0].dtype) in ("float", "half", "bfloat")
                     and a["direction"] in ("ne", "eq")
                 ):
-                    return f"{'' if a['direction'] == 'ne' else '!'}isnan({values[0]})"
+                    return f"{'' if a['direction'] == 'ne' else '!'}isnan(float({values[0]}))"
                 return format_scalar(a["direction"], ctype, tuple(values))
             case "select":
                 pred, on_true, on_false = values
+                if _clears_zero_sign(operands):
+                    # `x == 0 ? 0 : x` is `x` to RELAXED math, which ignores
+                    # the sign of zero; the bits of -0 are not.
+                    x = f"float({on_false})"
+                    return f"{ctype}(as_type<uint>({x}) == 0x80000000u ? 0.0f : {x})"
                 return format_scalar("select_n", ctype, (pred, on_false, on_true))
         operand_ctype = ctype_of(operands[0].dtype)
         if operand_ctype in ("long", "ulong"):
@@ -533,10 +545,17 @@ class Kernel:
                 raise UnsupportedProgram(f"metal: stablehlo.{node.name} on {operand_ctype}")
             if node.name == "remainder" and kind == "float":
                 self.require(*FMOD)
+            if node.name == "atan2":
+                self.require(*ATAN2)
             expr = EXTRA[node.name][kind].format(**dict(zip("abc", values, strict=False)))
             # Templates that compute in float narrow explicitly: bfloat has no
             # implicit conversion from float.
             return expr if operand_ctype in ("float", kind) else f"{operand_ctype}({expr})"
+        if node.name == "clamp" and operand_ctype in ("float", "half", "bfloat"):
+            # Metal's clamp of a NaN is a bound; XLA's is the NaN. In float:
+            # three bfloat arguments match several overloads of clamp.
+            low, x, high = (f"float({v})" for v in values)
+            return f"{operand_ctype}(isnan({x}) ? {x} : clamp({x}, {low}, {high}))"
         try:
             return format_scalar(ELEMENTWISE[node.name], operand_ctype, tuple(values), self)
         except EmitError as e:
@@ -785,7 +804,8 @@ class Kernel:
             f" << {8 * narrow * k}u)"
             for k in range(wide // narrow)
         ]
-        return f"as_type<{ctype}>({' | '.join(parts)})"
+        # Narrow operands promote to int: the union is narrowed again.
+        return f"as_type<{ctype}>({whole}({' | '.join(parts)}))"
 
     def _reduce_window(self, node: Op, coords: Coords) -> str:
         """A window of the base-dilated, padded input folded from the initial
@@ -998,11 +1018,36 @@ def reduction_source(kernel: Kernel, node: Op, output: Node, name: str, chunks: 
     return kernel.render([output], name, [], index="g")
 
 
+def _splat(node: Node) -> float | None:
+    """The value every element of `node` holds, when it broadcasts a constant."""
+    while isinstance(node, Op) and node.name in ("broadcast_in_dim", "reshape"):
+        [node] = node.operands
+    return node.splat if isinstance(node, Constant) else None
+
+
+def _clears_zero_sign(operands: Sequence[Node]) -> bool:
+    """Whether a select's operands spell `x == 0 ? +0 : x` on floats."""
+    pred, on_true, on_false = operands
+    return (
+        isinstance(pred, Op)
+        and pred.name == "compare"
+        and pred.attributes["direction"] == "eq"
+        and not pred.attributes["total"]
+        and pred.operands[0] is on_false
+        and _splat(pred.operands[1]) == 0
+        and _splat(on_true) == 0
+        and not math.copysign(1.0, _splat(on_true) or 0.0) < 0
+        and ctype_of(on_false.dtype) in ("float", "half", "bfloat")
+    )
+
+
 def variadic_reduction_source(
-    kernel: Kernel, reduction: VariadicReduce, outputs: list[Node], name: str
+    kernel: Kernel, reduction: VariadicReduce, outputs: list[Node], name: str, chunk: int = 0
 ) -> str:
     """One thread per output element folds the reducer body over the reduced
-    elements in order, which keeps first-index ties and NaN rules."""
+    elements in order, which keeps first-index ties and NaN rules. With
+    `chunk`, the kernel's last coordinate counts chunks of that many reduced
+    elements and each thread folds one of them, from the initial values."""
     accumulators = [Term.name(f"acc{k}") for k in range(len(outputs))]
     for acc, value in zip(accumulators, reduction.initial, strict=True):
         initial = kernel.value(value, ())
@@ -1012,7 +1057,13 @@ def variadic_reduction_source(
     reduced_shape = tuple(shape[d] for d in dims)
     size = math.prod(reduced_shape)
     if size:
-        kernel.lines.append(f"for (uint r = 0u; r < {size}u; ++r) {{")
+        if chunk:
+            first = f"{kernel.coords[-1]} * {chunk}u"
+            kernel.lines.append(
+                f"for (uint r = {first}, end = min({first} + {chunk}u, {size}u); r < end; ++r) {{"
+            )
+        else:
+            kernel.lines.append(f"for (uint r = 0u; r < {size}u; ++r) {{")
         red_coords = iter(delinear(Term.name("r"), reduced_shape))
         out_coords = iter(kernel.coords)
         coords = tuple(
@@ -1068,7 +1119,7 @@ def unpacked_source(kernel: Kernel, words: Node, output: Node, name: str) -> str
 
 def scatter_source(kernel: Kernel, node: Op, target: Node, name: str) -> str:
     """One thread per update element combines it into `target`, where its
-    index lies inside the operand.
+    window lies inside the operand.
 
     An assignment stores. An addition of 32-bit elements is an atomic add.
     Any other update is a compare-and-exchange loop on the element's 32-bit
@@ -1088,12 +1139,20 @@ def scatter_source(kernel: Kernel, node: Op, target: Node, name: str) -> str:
     for dim, index_dim in zip(a["batch"], a["index_batch"], strict=True):
         inner[dim] = f"long({index_coords[index_dim]})"
     window_dims = [d for d in range(len(node.shape)) if d not in a["inserted"] + a["batch"]]
+    # A window that does not lie inside the operand is dropped whole, as XLA
+    # does: jax masks the gradient of an update by that rule.
+    extents = [1] * len(node.shape)
     for dim, offset in zip(window_dims, a["window"], strict=True):
-        inner[dim] = f"({inner[dim]} + long({kernel.coords[offset]}))"
+        extents[dim] = updates.shape[offset]
     condition = (
-        " && ".join(f"({c} >= 0l && {c} < {n}l)" for c, n in zip(inner, node.shape, strict=True))
+        " && ".join(
+            f"({c} >= 0l && {c} <= {n - extent}l)"
+            for c, n, extent in zip(inner, node.shape, extents, strict=True)
+        )
         or "true"
     )
+    for dim, offset in zip(window_dims, a["window"], strict=True):
+        inner[dim] = f"({inner[dim]} + long({kernel.coords[offset]}))"
     kernel.lines.append(f"if ({condition}) {{")
     value = kernel.value(updates, kernel.coords)
     flat = linear(tuple(Term(f"uint({c})") for c in inner), node.shape).text

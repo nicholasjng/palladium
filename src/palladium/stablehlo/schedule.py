@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import hashlib
 import math
 from collections.abc import Sequence
 
@@ -64,6 +65,8 @@ from palladium.stablehlo.scalar import ctype_of
 
 # Buffer arguments one Metal kernel can bind.
 MAX_BUFFERS = 31
+# Reduced elements from which a multi-result reduction folds chunks in parallel.
+VARIADIC_CHUNKED = 1 << 14
 
 
 # A reduction stores an operand that other nodes read too, if computing it
@@ -238,6 +241,21 @@ def copy_source(dtype: np.dtype, gated: bool = False) -> tuple[str, str]:
     ), name
 
 
+def content_named(source: str, name: str) -> tuple[str, str]:
+    """`source` and its kernel `name`, renamed after what the kernel computes.
+
+    The scheduler names a kernel after its position among the launches, which
+    is unique but differs between kernels with the same body: the blocks of a
+    network would each compile their own copy. Named by a hash of the source,
+    equal kernels are one pipeline in the plugin's cache and in Metal's.
+    """
+    declaration = f"kernel void {name}("
+    assert source.count(declaration) == 1
+    digest = hashlib.blake2b(source.replace(declaration, "").encode(), digest_size=8).digest()
+    unique = f"{name.rsplit('_', 1)[0]}_{int.from_bytes(digest, 'big')}"
+    return source.replace(declaration, f"kernel void {unique}("), unique
+
+
 # A loop the host drives runs this many iterations between two reads of its
 # condition, after 1, 1, 2 and 4: a short loop wastes little, and a long one
 # waits for the GPU once in eight iterations.
@@ -325,10 +343,13 @@ class Scheduler:
         size = math.prod(nodes[0].shape) if size is None else size
         grid = size * (threads or 1) if grid is None else grid
         if math_mode is None:
-            # Reductions run SAFE. Everything else runs RELAXED: FAST assumes
-            # finite operands, so `x - x` and `x * 0` lose their NaNs and
-            # folded extrema their infinities and zero signs.
-            math_mode = SAFE if threads else RELAXED
+            # RELAXED reassociates and contracts, which breaks the error-free
+            # sums and products jax's own library code is written in (lgamma,
+            # the Bessel functions, tridiagonal solves), and FAST also drops
+            # NaNs and zero signs. SAFE costs nothing on a model's step and up
+            # to a quarter on a kernel that is one long polynomial.
+            math_mode = SAFE
+        source, name = content_named(source, name)
         self.launches.append(Launch(source, name, tuple(bound), grid, threads, math_mode))
 
     def schedule_variadic(self, node: ReductionResult) -> int:
@@ -343,6 +364,28 @@ class Scheduler:
         for result in outputs:
             self.fresh(result)
         self.bound([*reduction.inputs, *reduction.initial], len(outputs))
+        shape = reduction.inputs[0].shape
+        size = math.prod(shape[d] for d in reduction.dims)
+        if size >= VARIADIC_CHUNKED and math.prod(node.shape) < 128:
+            # A long fold to few results, an argmax over a flattened image,
+            # say, would run on a thread per result. StableHLO leaves the
+            # order of a reduction open and lets the initial values enter
+            # anywhere, so threads fold chunks, and one fold joins those in
+            # order: for an associative body, the result of the plain fold.
+            chunk = 1 << math.ceil(math.log2(size) / 2)
+            chunks = math.ceil(size / chunk)
+            partials: list[Node] = [self.buffer(o.dtype, (*node.shape, chunks)) for o in outputs]
+            name = f"variadic_reduce_{len(self.launches)}"
+            kernel = self.new_kernel(partials[0].shape)
+            source = variadic_reduction_source(kernel, reduction, partials, name, chunk)
+            self.launch(kernel, source, name, partials, math_mode=SAFE)
+            reduction = VariadicReduce(
+                partials,
+                reduction.initial,
+                reduction.parameters,
+                reduction.body,
+                (len(node.shape),),
+            )
         kernel = self.new_kernel(node.shape)
         name = f"variadic_reduce_{len(self.launches)}"
         source = variadic_reduction_source(kernel, reduction, outputs, name)
@@ -440,11 +483,9 @@ class Scheduler:
         costs a self.store and a read instead of index arithmetic.
         """
         while len(self.reads(node)) >= MAX_BUFFERS:
-            operands = [
-                o
-                for o in dependencies(node)
-                if isinstance(o, Op) and o not in self.slot_of and o not in self.stored
-            ]
+            # An operand that already has a buffer (a program output, say) is
+            # still fused until it is marked stored; marking it costs nothing.
+            operands = [o for o in dependencies(node) if isinstance(o, Op) and o not in self.stored]
             if not operands:
                 raise UnsupportedProgram(
                     f"metal: a value reads {len(self.reads(node))} buffers, over Metal's {MAX_BUFFERS}"
@@ -792,6 +833,12 @@ class Scheduler:
         buffers so the last pass writes the results."""
         if sort in self.sort_slots:
             return self.sort_slots[sort]
+        if 2 * len(sort.inputs) + 1 > MAX_BUFFERS:
+            # A pass reads and writes every operand, and reads the run widths.
+            raise UnsupportedProgram(
+                f"metal: stablehlo.sort of {len(sort.inputs)} operands, over "
+                f"{(MAX_BUFFERS - 1) // 2}"
+            )
         inputs = [self.materialize(x) for x in sort.inputs]
         shape = sort.inputs[0].shape
         n = shape[sort.dim] if shape else 1
@@ -809,6 +856,7 @@ class Scheduler:
         kernel = self.new_kernel(shape)
         name = f"sort_pass_{len(self.launches)}"
         source = sort_pass_source(kernel, sort, list(sort.inputs), widths, results, name)
+        source, name = content_named(source, name)
         # The sources bind first, in order, then the widths.
         assert list(kernel.buffers) == [*dict.fromkeys(sort.inputs), widths]
         reads = inputs
