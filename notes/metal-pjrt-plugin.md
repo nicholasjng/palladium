@@ -26,7 +26,31 @@ Works:
 - `reduce` with add, multiply, maximum, minimum, and, or, xor bodies over
   arbitrary axes, including empty reductions; any other scalar reducer body,
   variadic ones (argmax and argmin with first-index ties and NaN behavior)
-  and 64-bit integers as a sequential fold per output.
+  and 64-bit integers as a fold in order per output. A fold of 16,384
+  elements or more to fewer than 128 results runs as chunks of about the
+  square root of its length, one thread each, and a fold over the chunks:
+  StableHLO leaves the order of a reduction open and lets the initial value
+  enter anywhere, so an associative body gives the result of the plain fold.
+  An argmax over a flattened 1024 x 1024 x 2 array takes 2.3 ms on an M2,
+  48 ms as one fold.
+- complex64, lowered while the graph is imported
+  (`palladium.stablehlo.complex_numbers`): a complex tensor is a float32
+  tensor with a trailing axis of two, the layout of its buffer, so kernels and
+  the runtime see floats and only parameter and output slots carry the
+  complex type. Sums and structural ops (reshape, transpose, slices, pad,
+  gather, scatter, select, loops and conditionals) apply to both parts;
+  products, quotients, `abs`, `exp`, `expm1`, `log`, `log1p`, `sqrt`,
+  `rsqrt`, `sin`, `cos`, `tan`, `tanh`, the logistic function, `sign`,
+  powers, equality, ranges, products as reductions, and `dot_general` and
+  `convolution` (four real ones each) are written out in real arithmetic.
+  Host calls, LAPACK among them, see complex64 arrays over the same bytes.
+- `fft`, `ifft`, `rfft`, `irfft` over any number of trailing axes and any
+  length. A power of two is log2 n stored passes of a Stockham transform,
+  which needs no bit reversal; another length is Bluestein's convolution,
+  two transforms of the next power of two above 2n - 2, with the chirp's
+  spectrum a constant. On an M2 a transform of 2^20 elements takes 4.5 ms and
+  one of 2^22 19 ms (XLA:CPU 7.9 and 48 ms), of the prime 1,000,003, 18 ms
+  (36 ms).
 - Gather for JAX indexing, including batching, windows, negative indices and
   clip/fill lowering. Scatter with 32-bit indices: assignment on every type,
   and add, multiply, min, max or any scalar body on types of up to 32 bits,
@@ -41,7 +65,7 @@ Works:
   inside loops.
 - Dense linear algebra on LAPACK, between launches: Cholesky, triangular
   solves, LU, QR and its Householder form (`geqrf`, `householder_product`),
-  `eigh`, SVD, and the Hessenberg, tridiagonal and real Schur forms, and what
+  `eigh`, `eig`, SVD, and the Hessenberg, tridiagonal and real Schur forms, and what
   JAX builds on them (`solve`, `inv`, `det`, `slogdet`, `pinv`, `lstsq`,
   Gaussian log densities), with gradients and under `vmap`.
 - `sort` along any dimension with any comparator and several operands
@@ -49,10 +73,13 @@ Works:
   `searchsorted`, `unique` with a size, `random.permutation`), stable.
 - Cumulative reductions (`cumsum`, `cumprod`, `cummax`, `cummin`,
   `cumlogsumexp`, forward and reverse) along axes of any length.
-- `rng_bit_generator` (the `rbg` PRNGs), as Threefry on the element index.
+- `rng_bit_generator` (the `rbg` PRNGs), as Threefry on the element index;
+  8- and 16-bit draws are the low bits of 32-bit ones.
 - Floating `dot_general`: plain, transposed and batched products, multiple
   batch and contraction axes, vectors and empty dimensions. Integer and
-  boolean `dot_general`, as a reduction over products.
+  boolean `dot_general`, and convolutions of those types, as a reduction
+  over products. An algorithm preset over 16- and 32-bit floats is accepted:
+  the product runs at the operands' precision and accumulates in float32.
 - `convolution` (every layout, stride, padding, both dilations, window
   reversal, feature and batch groups), `reduce_window` with windows of any
   length and any scalar reducer body, and `select_and_scatter`.
@@ -73,13 +100,13 @@ Works:
 Fails with UNIMPLEMENTED, naming the op (`palladium.stablehlo` raises
 `UnsupportedProgram`):
 
-- complex numbers, and with them `fft`, `eig` and what needs them (`roots`,
-  `sqrtm`, the spectral functions of `jax.scipy.signal`);
+- complex128; on complex64, extrema as reductions, cumulative products,
+  sorting, and scatters that are neither a store nor a sum;
 - reducer, scatter and comparator bodies that are not scalar elementwise
   code, and `reduce_window` or `scatter` of several operands;
 - scatter that combines 64-bit elements, or takes 64-bit indices;
 - `select_and_scatter` reading more than 64 elements per output;
-- explicitly algorithm-selected dots;
+- dots with an algorithm preset on float64 or 8-bit floats;
 - a host callback with effects inside a loop condition or a reducer;
 - float64 arithmetic, and 64-bit integer operations without an explicit
   lowering (such as power).
@@ -217,8 +244,12 @@ tag>` also resolves offsets with `nm -n`.
    therefore cost index arithmetic and never a copy. Scalar ops reuse
    palladium's templates (`emit.numeric.format_scalar`). `func.call` and
    `stablehlo.composite` are inlined. Non-splat constants become constant
-   slots. Fused kernels run RELAXED math: FAST folds `x != x` to false and
-   loses the NaN of `x - x`. GEMMs and user kernels keep their own mode.
+   slots. Fused kernels run SAFE math. RELAXED reassociates and contracts,
+   which breaks the error-free sums and products of jax's own `lgamma`,
+   Bessel functions and tridiagonal solves (`iv(50, 90)` was infinite), and
+   FAST also folds `x != x` to false and loses the NaN of `x - x`. SAFE
+   costs nothing on the SAM2 step and 0 to 23% on kernels that are one
+   elementwise chain. GEMMs and user kernels keep their own mode.
 6. **Execution.** `Execute` binds slots to buffers, encodes every launch
    into one command buffer, commits it with a completion handler and
    returns. Passthrough and repeated outputs and donation copybacks use blit
@@ -235,15 +266,20 @@ tag>` also resolves offsets with `nm -n`.
    host step calls `palladium._pjrt._host` with pointers into the buffers'
    shared memory; NumPy views them without a copy. A program with such
    steps therefore blocks its caller and does not pipeline.
-8. **Storage sharing.** Fresh slots that are not outputs share storage when
-   their lifetimes, from the first step binding them to the last, do not
-   overlap and their byte sizes match (`program.share_storage`). A slot
-   bound inside a host-driven loop lives for the whole loop. An execution's
-   memory is then bounded by the program's widest point: the SAM2 step at
-   1024 px exhausted a 16 GB M2 without it.
+8. **Storage sharing.** Fresh slots that are not outputs live in arenas:
+   each gets a byte range of one long buffer, bound at its offset, and
+   ranges of slots whose lifetimes (from the first step binding them to the
+   last) overlap are disjoint (`program.share_storage`). Slots are placed
+   largest first, each at the lowest free offset, which for the SAM2 steps
+   reaches the largest sum of live bytes at any step. A slot bound inside a
+   host-driven loop lives for the whole loop; one a branch reads keeps a
+   buffer of its own. An execution's memory is then bounded by the
+   program's widest point: the SAM2 step at 1024 px exhausted a 16 GB M2
+   without sharing, took 4.4 GB when only slots of equal size shared, and
+   takes 3.1 GB in an arena.
 9. **Buffer reuse.** Buffers come from a pool keyed by requested size,
-   since a fresh MTLBuffer is zeroed on allocation. The pool holds up to a
-   quarter of the device's recommended working set (`PALLADIUM_POOL_BYTES`
+   since a fresh MTLBuffer is zeroed on allocation. The pool holds up to
+   half of the device's recommended working set (`PALLADIUM_POOL_BYTES`
    overrides it) and evicts its oldest free buffers. Each dispatch holds
    independent owners of all input, intermediate and output storage until
    completion. At most 16 executions are in flight: without the bound, a
@@ -349,7 +385,7 @@ in-place carries are optimizations of counted loops only.
 emit a `palladium_host` custom call naming a Python function by index: for
 `pure_callback`, `io_callback`, `debug_callback`, `debug_print` and
 `checkify`'s check, and for `cholesky`, `triangular_solve`, `lu`, `qr`,
-`geqrf`, `householder_product`, `eigh`, `svd`, `hessenberg`, `tridiagonal`
+`geqrf`, `householder_product`, `eigh`, `eig`, `svd`, `hessenberg`, `tridiagonal`
 and `schur`, which run on LAPACK through NumPy and SciPy (MLX runs them on
 the CPU too). The compiler schedules the inputs into buffers, then the
 step, then reads the results as buffers. Calls with effects run in program
@@ -398,8 +434,9 @@ the probabilities. It runs as one Pallas kernel through the TensorOps
 recognizer: a threadgroup per tile of queries with the softmax in
 registers, each head a batch, so the queries-by-keys scores take no buffer.
 The match is by structure through the reshapes `jnp.matmul` adds; lengths
-must fill the kernel's tiles and heads be 16 to 128 wide in steps of 16,
-otherwise the graph is scheduled as written. A gradient is: there the
+must fill the kernel's tiles and heads be at most 128 wide, in steps of 8
+on `simdgroup_matrix` (so SAM2's 56 fits) and of 16 on TensorOps; otherwise
+the graph is scheduled as written. A gradient is: there the
 probabilities have other readers.
 
 **Shared reduction operands.** A reduction stores its operand first when
@@ -478,6 +515,22 @@ Two float32 training runs drift apart even on one backend, so over long
 runs the yardstick is CPU against itself from parameters moved by one ulp,
 and a float64 run on the same data (`examples/pjrt_long_run.py`).
 
+A scatter window that is partially out of bounds is discarded as a whole,
+as XLA does. The
+[StableHLO scatter specification](https://openxla.org/stablehlo/spec#scatter)
+keeps its in-bounds elements, but jax masks the gradients of `scatter_max`
+and its relatives by XLA's rule, and the tangents are NaN otherwise.
+
+Elementary functions are Metal's `precise::` forms. Under RELAXED math the
+plain ones are approximations: `log(1 + 1e-7)` is 40% off, `exp` and `pow`
+up to 60 ulp, `tanh` 70 ulp, against 1 to 3 ulp, at the same speed on an M2.
+Helpers cover what Metal gets wrong in every mode: `tanh` past 44 is NaN,
+`atan2` is NaN at the origin and takes the wrong branch for a negative zero
+`x`, `clamp` of a NaN is a bound, `sin` reduces its argument in the
+operand's precision (a float16 100 is 0.03 off). `x == 0 ? 0 : x`, which
+jax writes to clear the sign of zero, tests the bits, since RELAXED math
+does not tell the zeros apart.
+
 The floating remainder is an exact helper, in the plugin and in Pallas
 kernels: Metal defines `fmod(x, y)` as `x - y * trunc(x / y)`, which returns
 `x` for some `fmod(x, x)` and loses every digit of a large quotient.
@@ -486,10 +539,6 @@ Known differences from XLA:CPU:
 
 - Duplicate floating scatter updates apply in an implementation-dependent
   order.
-- A `lax.scatter_add` window that is partially out of bounds is discarded
-  as a whole by XLA:CPU. This lowering keeps its in-bounds elements, as the
-  [StableHLO scatter specification](https://openxla.org/stablehlo/spec#scatter)
-  says. The `x[idx]` and `x.at[idx].add` forms match CPU.
 - Float-to-narrow-integer conversion of out-of-range values is undefined on
   both backends.
 - Subnormal numbers flush to zero on the GPU, so a remainder by one is NaN
@@ -513,15 +562,17 @@ Known differences from XLA:CPU:
   31 ms. Indirect dispatch would also save the iterations run past the end.
   Selective dispatch of expensive `case` branches made of kernels, as host
   calls in branches already have.
-- Complex numbers and `fft`.
+- Complex numbers: the elementary functions still missing, a quotient that
+  does not overflow where the operands do not, and kernels that compute both
+  parts of an element at once: a product now evaluates its operands once per
+  part. `fft`: passes of radix 4 or 8 would halve or third the launches and
+  the memory traffic, and a real input needs only a transform of half the
+  length; `rfft2` of 8 x 1024 x 1024 takes 30 ms against 4.7 ms on XLA:CPU.
 - Linear algebra on the GPU: one thread per matrix for batches of small
   Cholesky factorizations and triangular solves, which SBI's Gaussian
   posteriors use; the host steps stop the pipeline.
 - Sort: start from short runs sorted in registers, to save the first
   passes; a sort of a million elements is 20 launches of a million threads.
-- Storage sharing ignores slots of different sizes; the pool then drops and
-  reallocates buffers when a step's working set exceeds it (175 new buffers
-  per SAM2 step at 1024 px on a 16 GB M2).
 - Products: epilogue fusion, avoiding transposed packing, reading split-K
   chunks in place instead of copying the left operand, small and tail
   products.

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
 import math
+import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 
 import ml_dtypes
@@ -42,6 +44,9 @@ def tensor_type(value: ir.Value) -> tuple[np.dtype, tuple[int, ...]]:
         return np.dtype(np.bool_), (0,)
     t = ir.RankedTensorType(value.type)
     name = str(t.element_type)
+    if name == "complex<f32>":
+        # A pair of floats per element, real part first (see complex_numbers).
+        return _DTYPES["f32"], (*t.shape, 2)
     if name not in _DTYPES:
         raise UnsupportedProgram(f"metal: element type {name} is not supported")
     return _DTYPES[name], tuple(t.shape)
@@ -351,6 +356,32 @@ def _trip_count(
     return max(0, int(bound.splat) - inductions[k][0])
 
 
+_PRINTED_NUMBER = re.compile(r"0x[0-9A-Fa-f]+|[-+]?(?:nan|inf|[0-9.]+(?:[eE][-+]?[0-9]+)?)")
+
+
+def printed_elements(op, dtype: np.dtype) -> np.ndarray:
+    """The elements of a constant, flat, read from its printed form, for
+    element types the Python bindings cannot read: one hexadecimal string of
+    the bytes, or numbers, of which those spelled by their bits are
+    hexadecimal too. A complex element is two numbers of `dtype`."""
+    text = str(op)
+    body = text[text.index("dense<") + 6 : text.rindex("> :")]
+    if body.startswith('"0x'):
+        return np.frombuffer(bytes.fromhex(body[3:-1]), dtype)
+    bits = np.dtype(f">u{dtype.itemsize}")
+    return np.array(
+        [
+            np.frombuffer(bytes.fromhex(token[2:].zfill(2 * dtype.itemsize)), bits)[0]
+            .astype(bits.newbyteorder("="))
+            .view(dtype)
+            if token.startswith("0x")
+            else float(token)
+            for token in _PRINTED_NUMBER.findall(body)
+        ],
+        dtype,
+    )
+
+
 def _constant(op) -> Constant:
     dtype, shape = tensor_type(op.result)
     attr = ir.DenseElementsAttr(op.attributes["value"])
@@ -360,8 +391,8 @@ def _constant(op) -> Constant:
             if isinstance(value, kind):
                 return Constant(dtype, shape, value.value)
     if dtype == ml_dtypes.bfloat16:
-        fp = ir.DenseFPElementsAttr(attr)
-        array = np.array([fp[i] for i in range(len(fp))], dtype).reshape(shape)
+        # The bindings read neither its buffer nor its elements.
+        array = printed_elements(op, dtype).reshape(shape)
     else:
         array = np.array(attr, dtype).reshape(shape)
     return Constant(dtype, shape, None, array)
@@ -408,7 +439,8 @@ def _reducer(op, region: int = 0) -> str | None:
 def _window(op) -> dict:
     """The geometry of a reduce_window."""
     a = op.attributes
-    rank = len(tensor_type(op.operands[0])[1])
+    # Of the tensor: the node of a complex one has an axis more.
+    rank = len(ir.RankedTensorType(op.operands[0].type).shape)
     return {
         "window": _array(a, "window_dimensions", 1, rank),
         "strides": _array(a, "window_strides", 1, rank),
@@ -460,7 +492,7 @@ def _cumulative(x: Node, init: Node, a: dict, shape: tuple[int, ...]) -> Node | 
 
 # Internal ops that fold with a loop per output element: computed once into a
 # buffer, never refolded by each kernel that reads them.
-STORED = ("fold_blocks", "fold_before", "fold_within")
+STORED = ("fold_blocks", "fold_before", "fold_within", "materialize")
 
 
 def _attributes(op) -> dict:
@@ -491,9 +523,14 @@ def _attributes(op) -> dict:
         }
     if name == "dot_general":
         if "algorithm" in a:
-            raise UnsupportedProgram(
-                "metal: stablehlo.dot_general explicit algorithms are not supported"
-            )
+            # An algorithm names the least precision the product may run at.
+            # The GEMM runs at the operands' own and accumulates in float32,
+            # which serves every preset of 16- and 32-bit floats.
+            types = set(re.findall(r"_type = (\w+)", str(a["algorithm"])))
+            if not types <= {"f16", "bf16", "f32", "tf32"}:
+                raise UnsupportedProgram(
+                    f"metal: stablehlo.dot_general algorithms on {sorted(types)} are not supported"
+                )
         dims = stablehlo.DotDimensionNumbers(a["dot_dimension_numbers"])
         return {
             "lhs_batch": tuple(dims.lhs_batching_dimensions),
@@ -568,6 +605,8 @@ def _attributes(op) -> dict:
 
 
 _DISPATCH_TARGET = "palladium_dispatch"
+# Ops on complex numbers that `walk` builds itself, one part at a time.
+_COMPLEX_PARTWISE = ("stablehlo.scatter", "stablehlo.reduce_window")
 
 
 # Elements one reduce_window or select_and_scatter output element may read,
@@ -606,6 +645,17 @@ def owns_slot(node: Node) -> bool:
         return True
     return isinstance(node, Op) and (
         node.name in ("dot_general", "scatter") or (node.name == "reduce" and not is_short(node))
+    )
+
+
+def _scatter_or_window(
+    name: str, dtype: np.dtype, attributes: dict, operands: list[Node], shape: tuple[int, ...]
+) -> Node:
+    """The node of a scatter or a reduce_window of `operands`."""
+    if name == "stablehlo.scatter":
+        return Op("scatter", operands, dtype, shape, attributes)
+    return _cumulative(*operands, attributes, shape) or Op(
+        "reduce_window", operands, dtype, shape, attributes
     )
 
 
@@ -736,6 +786,17 @@ def _grouped_product(
     return Op("reshape", [grouped], dtype, (rows, *outputs, out_features), {})
 
 
+def _dot(operands: list[Node], dtype: np.dtype, shape: tuple[int, ...], attributes: dict) -> Op:
+    """A dot_general node: of integers or booleans, the sum over products.
+    Floating operands of two types are converted to the result's."""
+    if dtype.kind not in "iub" and operands[0].dtype != operands[1].dtype:
+        operands = [
+            x if x.dtype == dtype else Op("convert", [x], dtype, x.shape, {}) for x in operands
+        ]
+    node = Op("dot_general", operands, dtype, shape, attributes)
+    return _summed_products(node) if dtype.kind in "iub" else node
+
+
 def _convolution(op, lhs: Node, rhs: Node) -> Node:
     """A convolution as a product of its input's patches with the kernel.
 
@@ -756,6 +817,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
     output_spatial = list(d.output_spatial_dimensions)
     rank = len(spatial)
     dtype, shape = tensor_type(op.result)
+    shape = shape[: len(lhs.shape)]  # of one part of a complex result
     window = tuple(rhs.shape[k] for k in kernel_spatial)
     outputs = tuple(shape[o] for o in output_spatial)
     reversal = (
@@ -807,8 +869,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
         patches = Op(
             "conv_patches", [lhs], lhs.dtype, (batch, *outputs, *window, features), attributes
         )
-        product = Op(
-            "dot_general",
+        product = _dot(
             [patches, kernel],
             dtype,
             (batch, *outputs, kernel.shape[-1]),
@@ -859,8 +920,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
                 tuple(tapped.shape[k] for k in order),
                 {"perm": order},
             )
-            phased_product = Op(
-                "dot_general",
+            phased_product = _dot(
                 [patches, tapped],
                 dtype,
                 (batch, *reduced, *phases, kernel.shape[-1]),
@@ -880,8 +940,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
                 (*phases, batch, *reduced, *taps, features),
                 attributes,
             )
-            phased_product = Op(
-                "dot_general",
+            phased_product = _dot(
                 [patches, tapped],
                 dtype,
                 (*phases, batch, *reduced, kernel.shape[-1]),
@@ -967,20 +1026,24 @@ def _rng_bits(op, state: Node) -> list[Node]:
 
     StableHLO leaves the generator to the implementation. This one is
     Threefry-2x32 keyed by the state, counting output elements; the next
-    state is the state plus one in its first word.
+    state is the state plus one in its first word, when bits were drawn.
     """
     if state.dtype not in (np.uint32, np.uint64) or len(state.shape) != 1:
         raise UnsupportedProgram(
             "metal: stablehlo.rng_bit_generator needs a uint32 or uint64 state"
         )
     dtype, shape = tensor_type(op.results[1])
-    if dtype.kind not in "iu" or dtype.itemsize not in (4, 8):
+    if dtype.kind not in "iu":
         raise UnsupportedProgram(f"metal: stablehlo.rng_bit_generator of {dtype}")
     step = np.zeros(state.shape, state.dtype)
-    step[:1] = 1
+    step[:1] = 1 if math.prod(shape) else 0  # no bits drawn leave the state, as in XLA
     advanced = Op(
         "add", [state, Constant(state.dtype, state.shape, None, step)], state.dtype, state.shape, {}
     )
+    if dtype.itemsize < 4:
+        # The low bits of 32-bit draws.
+        words = Op("rng_bits", [state], np.dtype(np.uint32), shape, {})
+        return [advanced, Op("convert", [words], dtype, shape, {})]
     return [advanced, Op("rng_bits", [state], dtype, shape, {})]
 
 
@@ -1001,6 +1064,13 @@ def _scalar_body(values: list[Node], parameters: list[Parameter], what: str) -> 
 _HOST_TARGET = "palladium_host"
 
 
+def _is_host_call(op) -> bool:
+    return (
+        op.operation.name == "stablehlo.custom_call"
+        and ir.StringAttr(op.attributes["call_target_name"]).value == _HOST_TARGET
+    )
+
+
 def _host_callback(op, inputs: list[Node]) -> Host:
     """A `palladium_host` custom call: the function `palladium.host` registered
     under the call's index, run on the host."""
@@ -1011,7 +1081,31 @@ def _host_callback(op, inputs: list[Node]) -> Host:
     name, function = host.registered(ir.IntegerAttr(config["index"]).value)
     types = [tensor_type(value) for value in op.results]
     effect = "has_side_effect" in a and ir.BoolAttr(a["has_side_effect"]).value
+    complex_in, complex_out = (
+        ["complex<" in str(value.type) for value in values] for values in (op.operands, op.results)
+    )
+    if any(complex_in) or any(complex_out):
+        function = _on_complex(function, complex_in, complex_out)
     return host_call(name, function, inputs, types, effect)
+
+
+def _on_complex(function: Callable, complex_in: list[bool], complex_out: list[bool]) -> Callable:
+    """`function` of complex arrays, on the pairs of floats the kernels hold
+    them as: the bytes are those of complex64."""
+
+    def on_pairs(*arrays):
+        arrays = [
+            a.view(np.complex64).reshape(a.shape[:-1]) if flag else a
+            for a, flag in zip(arrays, complex_in, strict=True)
+        ]
+        return [
+            np.ascontiguousarray(r, np.complex64).view(np.float32).reshape(*np.shape(r), 2)
+            if flag
+            else r
+            for r, flag in zip(function(*arrays), complex_out, strict=True)
+        ]
+
+    return on_pairs
 
 
 def import_graph(
@@ -1020,6 +1114,8 @@ def import_graph(
     """The main function, and it as a DAG of nodes, calls and composites
     inlined: its parameters, results and the host calls that run for their
     effect, with the number of ops that took, inlined ones counted per call."""
+    from palladium.stablehlo import complex_numbers  # it builds this module's nodes
+
     functions = {
         ir.StringAttr(op.attributes["sym_name"]).value: op
         for op in module.body.operations
@@ -1111,6 +1207,17 @@ def import_graph(
                     # The loop runs for its effects even if no carry is read.
                     effects[-1].append(loop)
                 continue
+            if (
+                name.startswith("stablehlo.")
+                and name not in _COMPLEX_PARTWISE
+                and not _is_host_call(op)
+                and any(complex_numbers.is_complex(v) for v in (*op.operands, *op.results))
+            ):
+                if len(op.results) != 1:
+                    raise UnsupportedProgram(f"metal: {name} on complex numbers")
+                operands = [env[v] for v in op.operands]
+                env[op.result] = complex_numbers.lower(op, operands, *tensor_type(op.result))
+                continue
             if name == "stablehlo.reduce" and (
                 # Any body, folded in order by one thread per output; so are
                 # 64-bit integers, which the SIMD-group collectives lack.
@@ -1157,12 +1264,16 @@ def import_graph(
                 dtype, shape = tensor_type(op.result)
                 if name == "stablehlo.scatter":
                     attributes = {**_attributes(op), "update": kind}
-                    env[op.result] = Op("scatter", operands, dtype, shape, attributes)
                 else:
                     attributes = {**_window(op), "reducer": kind}
-                    env[op.result] = _cumulative(*operands, attributes, shape) or Op(
-                        "reduce_window", operands, dtype, shape, attributes
-                    )
+                build = functools.partial(_scatter_or_window, name, dtype, attributes)
+                if complex_numbers.is_complex(op.result):
+                    # Assignments and sums treat the two parts alike.
+                    if kind not in ("set", "add"):
+                        raise UnsupportedProgram(f"metal: {name} of complex numbers but a sum")
+                    env[op.result] = complex_numbers.partwise(op, operands, shape, build)
+                else:
+                    env[op.result] = build(operands, shape)
                 continue
             if name == "stablehlo.sort":
                 inputs = [env[v] for v in op.operands]
@@ -1211,10 +1322,10 @@ def import_graph(
                 attributes = _attributes(op)
                 dtype, shape = tensor_type(op.result)
                 operands = [env[v] for v in op.operands]
-                node = Op(short, operands, dtype, shape, attributes)
-                if short == "dot_general" and dtype.kind in "iub":
-                    node = _summed_products(node)
-                env[op.result] = node
+                if short == "dot_general":
+                    env[op.result] = _dot(operands, dtype, shape, attributes)
+                else:
+                    env[op.result] = Op(short, operands, dtype, shape, attributes)
             else:
                 raise UnsupportedProgram(f"metal: {name} is not supported yet")
         raise UnsupportedProgram("metal: function without a return")

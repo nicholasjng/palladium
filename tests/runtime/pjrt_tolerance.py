@@ -5,7 +5,8 @@ Floating arrays must agree in normwise relative error,
 relative error is unattainable for values that cancel to near zero, and a
 fixed absolute tolerance is vacuous for arrays whose scale is below it (such
 as Adam's second moments). Integers and booleans match exactly; nonfinite
-values must match in position and value.
+values must match in position and value. Complex arrays compare as pairs of
+floats. Types must match.
 """
 
 import numpy as np
@@ -20,6 +21,10 @@ def assert_normwise_close(actual, desired, rtol: float | None = None, err_msg: s
     if d.dtype.kind in "biu":
         np.testing.assert_array_equal(a, d, err_msg=err_msg)
         return
+    assert a.dtype == d.dtype, f"{err_msg}: {a.dtype} versus {d.dtype}"
+    if d.dtype.kind == "c":
+        # Complex elements as their two parts, which must agree alike.
+        a, d = (np.stack([x.real, x.imag], axis=-1) for x in (a, d))
     if rtol is None:
         rtol = RTOL[d.dtype.itemsize]
     a, d = a.astype(np.float64), d.astype(np.float64)

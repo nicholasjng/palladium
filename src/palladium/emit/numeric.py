@@ -80,6 +80,7 @@ HELPERS: dict[str, tuple[str, str]] = {
     "erf": (
         "pd_erf",
         """inline float pd_erf(float x) {
+    if (isnan(x)) return x;
     float a = fabs(x);
     if (a < 0.5f) {
         float t = x * x;
@@ -93,7 +94,7 @@ HELPERS: dict[str, tuple[str, str]] = {
     float t = 1.0f / fma(0.3275911f, a, 1.0f);
     float poly = fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t,
                          -0.284496736f), t, 0.254829592f) * t;
-    float y = 1.0f - poly * exp(-a * a);
+    float y = 1.0f - poly * precise::exp(-a * a);
     return x < 0.0f ? -y : y;
 }""",
     ),
@@ -112,14 +113,14 @@ HELPERS: dict[str, tuple[str, str]] = {
     p = fma(t, p, 0.09678418f);
     p = fma(t, p, 0.37409196f);
     p = fma(t, p, 1.00002368f);
-    float r = t * exp(fma(t, p, -z * z - 1.26551223f));
+    float r = t * precise::exp(fma(t, p, -z * z - 1.26551223f));
     return x >= 0.0f ? r : 2.0f - r;
 }""",
     ),
     "erf_inv": (
         "pd_erfinv",
         """inline float pd_erfinv(float x) {
-    float w = -log((1.0f - x) * (1.0f + x));
+    float w = -precise::log((1.0f - x) * (1.0f + x));
     float p;
     if (w < 5.0f) {
         w = w - 2.5f;
@@ -151,7 +152,7 @@ HELPERS: dict[str, tuple[str, str]] = {
         "pd_expm1",
         """inline float pd_expm1(float x) {
     if (fabs(x) >= 0.25f) {
-        return exp(x) - 1.0f;
+        return precise::exp(x) - 1.0f;
     }
     float p = fma(x, 1.0f / 7.0f, 1.0f);
     p = fma(x / 6.0f, p, 1.0f);
@@ -166,7 +167,7 @@ HELPERS: dict[str, tuple[str, str]] = {
         "pd_log1p",
         """inline float pd_log1p(float x) {
     if (fabs(x) >= 0.25f) {
-        return log(1.0f + x);
+        return precise::log(1.0f + x);
     }
     float s = x / (2.0f + x);
     float s2 = s * s;
@@ -192,11 +193,41 @@ for _op, (_name, _coefficient) in _SMALL_ARGUMENT.items():
     HELPERS[_op] = (
         _name,
         f"""inline float {_name}(float x) {{
-    return fabs(x) < 0.01f ? x * fma(x * x, {_coefficient}, 1.0f) : {_op}(x);
+    return fabs(x) < 0.01f ? x * fma(x * x, {_coefficient}, 1.0f) : precise::{_op}(x);
 }}""",
     )
 
+# Metal's tanh overflows to NaN from |x| near 44; from 10 on it rounds to 1.
+# Computed on |x|, it is odd to the bit.
+HELPERS["tanh"] = (
+    "pd_tanh",
+    """inline float pd_tanh(float x) {
+    float a = fabs(x);
+    float small = a * fma(a * a, 1.0f / -3.0f, 1.0f);
+    return copysign(a < 0.01f ? small : (a > 10.0f ? 1.0f : precise::tanh(a)), x);
+}""",
+)
 
+# Metal's atan2 returns NaN at (0, 0) and takes the wrong branch for a
+# negative zero x; this one follows C: the angle of the magnitudes in the
+# first octant, unfolded by the signs, which are read from the bits.
+ATAN2 = (
+    "pd_atan2",
+    """inline float pd_atan2(float y, float x) {
+    if (isnan(x) || isnan(y)) return NAN;
+    float ax = fabs(x), ay = fabs(y);
+    float low = min(ax, ay), high = max(ax, ay);
+    float r = high == 0.0f ? 0.0f : (isinf(low) ? 0.78539816f : atan(low / high));
+    if (ay > ax) r = 1.57079633f - r;
+    if (as_type<int>(x) < 0) r = 3.14159265f - r;
+    return as_type<int>(y) < 0 ? -r : r;
+}""",
+)
+
+
+# The plain exp, log, pow and sqrt are approximations under RELAXED and FAST
+# math: log(1 + 1e-7) is 40% off, exp and pow up to 60 ulp. The precise::
+# forms stay within 3 ulp and take as long on an M2.
 ELEMENTWISE: dict[str, str] = {
     # binary
     "add": "({a} + {b})",
@@ -205,17 +236,17 @@ ELEMENTWISE: dict[str, str] = {
     "sub": "({a} - {b})",
     "mul": "({a} * {b})",
     "div": "({a} / {b})",
-    "pow": "pow({a}, {b})",
+    "pow": "precise::pow({a}, {b})",
     # unary
     "neg": "-{a}",
     "abs": "fabs({a})",
-    "exp": "exp({a})",
-    "log": "log({a})",
+    "exp": "precise::exp({a})",
+    "log": "precise::log({a})",
     "sin": "sin({a})",
     "cos": "cos({a})",
-    "sqrt": "sqrt({a})",
+    "sqrt": "precise::sqrt({a})",
     "rsqrt": "rsqrt({a})",
-    "exp2": "exp2({a})",
+    "exp2": "precise::exp2({a})",
     "tan": "tan({a})",
     "asin": "asin({a})",
     "acos": "acos({a})",
@@ -226,7 +257,7 @@ ELEMENTWISE: dict[str, str] = {
     "floor": "floor({a})",
     "ceil": "ceil({a})",
     "square": "({a} * {a})",
-    "logistic": "(1.0f / (1.0f + exp(-{a})))",
+    "logistic": "(1.0f / (1.0f + precise::exp(-{a})))",
     "is_finite": "isfinite({a})",
     # ternary
     "select_n": "({a} ? {c} : {b})",  # a: predicate (bool), c when true, b when false

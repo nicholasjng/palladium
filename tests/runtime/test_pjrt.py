@@ -909,20 +909,15 @@ def test_scatter_add_and_embedding_gradients_match_cpu():
             got=run(*(jax.device_put(a,metal) for a in (x,i,v)))
             want=run(*(jax.device_put(a,cpu) for a in (x,i,v)))
             np.testing.assert_array_equal(np.asarray(got),np.asarray(want))
-        # StableHLO bounds-checks each result index. XLA CPU drops whole windows
-        # crossing an edge, so use the specification's scalar reference here.
+        # A window crossing an edge is dropped whole, as XLA does; StableHLO
+        # would keep its elements inside, which jax's gradients do not expect.
         for dtype in (np.float32,np.float16,ml_dtypes.bfloat16):
-            x=np.zeros(7,dtype)
-            i=np.array([[-1],[5],[2]],np.int32)
-            v=np.ones((3,4),dtype)
-            got=jax.jit(lambda x,i,v:lax.scatter_add(x,i,v,dims,mode='drop'))(
-                *(jax.device_put(a,metal) for a in (x,i,v)))
-            want=x.copy()
-            for row,start in enumerate(i[:,0]):
-                for offset in range(v.shape[1]):
-                    if 0<=start+offset<len(want):
-                        want[start+offset]+=v[row,offset]
-            np.testing.assert_array_equal(np.asarray(got),want)
+            args=np.zeros(7,dtype),np.array([[-1],[5],[2]],np.int32),np.ones((3,4),dtype)
+            run=jax.jit(lambda x,i,v:lax.scatter_add(x,i,v,dims,mode='drop'))
+            got=run(*(jax.device_put(a,metal) for a in args))
+            want=run(*(jax.device_put(a,cpu) for a in args))
+            np.testing.assert_array_equal(np.asarray(got),np.asarray(want))
+            np.testing.assert_array_equal(np.asarray(got),[0,0,1,1,1,1,0])
     """)
 
 
@@ -938,7 +933,8 @@ def test_argmax_argmin_and_variadic_reducers_match_cpu():
             x=rng.integers(0,7,(3,5,37)).astype(dtype)
             for axis in (0,1,2,None):
                 cases.append((lambda x,axis=axis:(x.argmax(axis),x.argmin(axis)),x))
-        for n in (1,33,10001):
+        # 70001 elements fold in parallel chunks, the last one short.
+        for n in (1,33,10001,70001):
             x=np.zeros((5,n),np.float32)
             x[0,:]=np.nan
             x[1,:]=np.inf
@@ -947,6 +943,10 @@ def test_argmax_argmin_and_variadic_reducers_match_cpu():
             x[4,:]=-0.0
             x[4,-1]=0.0
             cases.append((lambda x:(x.argmax(-1),x.argmin(-1)),x))
+        x=rng.integers(0,50,(3,70001)).astype(np.float32)
+        x[1,40000]=x[1,69999]=np.nan
+        cases.append((lambda x:(x.argmax(-1),x.argmin(-1)),x))
+        cases.append((lambda x:(x.argmax(),x.argmin()),x[0,:70000].reshape(7,-1).astype(np.int32)))
         x=np.array([[2**30+1,2**30+2,2**30+2],[-2**31,2**31-1,0]],np.int32)
         cases.append((lambda x:(x.argmax(-1),x.argmin(-1)),x))
         cases.append((lambda x:lax.reduce((x,x*2),(np.float32(0),np.float32(0)),
@@ -1080,10 +1080,10 @@ def test_unsupported_ops_report_unimplemented():
     result = _run("""
         import jax, jax.numpy as jnp, numpy as np
         assert float(jax.device_put(np.ones(3, np.float32), jax.devices("cpu")[0]).sum()) == 3
-        jax.jit(lambda x: jnp.fft.fft(x).real)(jnp.ones(3, device=jax.devices("metal")[0]))
+        jax.jit(lambda x: jnp.sort(x + 0j).real)(jnp.ones(3, device=jax.devices("metal")[0]))
     """)
     assert result.returncode != 0
-    assert "UNIMPLEMENTED: metal: element type complex<f32> is not supported" in result.stderr
+    assert "UNIMPLEMENTED: metal: stablehlo.sort on complex numbers" in result.stderr
 
 
 def test_registers_only_when_jax_platforms_names_metal():
@@ -1151,7 +1151,9 @@ def test_pooling_and_its_gradient_match_cpu():
             lambda x: lax.reduce_window(x, 0.0, lax.add, (1, 3, 3, 1), (1, 1, 1, 1), 'SAME') / 9,
         ]
         for pool in pools:
-            assert_matches_cpu(pool, x, exact=True)
+            # XLA divides by a constant as a product with its reciprocal,
+            # an ulp from the quotient that SAFE math computes.
+            assert_matches_cpu(pool, x, exact=pool is not pools[2], rtol=1e-6)
             assert_matches_cpu(jax.grad(lambda x, pool=pool: jnp.sum(jnp.cos(pool(x)))), x, rtol=1e-6)
         # Windows entirely on dilation holes give the initial value, inf.
         dilated = lambda x: lax.reduce_window(x, jnp.inf, lax.min, (1, 2, 2, 1), (1, 1, 1, 1), 'VALID',
@@ -1747,7 +1749,8 @@ def test_sam2_lora_steps_match_cpu():
     """The SAM2 port of examples/sam2 (Hiera trunk, neck, prompt encoder and
     mask decoder) with random weights: the logits and three LoRA training
     steps agree with the CPU backend, as written and with its global
-    attention on the flash-attention kernels, forward and backward."""
+    attention on the flash-attention kernels, forward and backward; so do
+    heads of 56, the width of base+, which those kernels take padded."""
     _check("""
         import dataclasses
         import jax, numpy as np
@@ -1762,9 +1765,9 @@ def test_sam2_lora_steps_match_cpu():
         boxes = np.array([[16, 20, 100, 88]], np.float32)
         masks = np.zeros((1, 128, 128), np.float32)
         masks[0, 20:88, 16:100] = 1.0
-        lora = init_lora(plain, rank=4)
 
         def run(device, config):
+            lora = init_lora(config, rank=4)
             with jax.default_device(jax.devices(device)[0]):
                 params = init_params(config, seed=0)
                 logits = jax.jit(lambda i, b: forward(params, config, i, b))(images, boxes)
@@ -1782,6 +1785,350 @@ def test_sam2_lora_steps_match_cpu():
         assert float(want[1][2]) < float(want[1][0])
         for config in (plain, fused):
             assert_trees_close(run("metal", config), want, rtol=1e-4)
+        wide = dataclasses.replace(plain, embed_dim=112, num_heads=2)
+        assert {spec.dim_out // spec.num_heads for spec in block_specs(wide)} == {56}
+        padded = dataclasses.replace(wide, fused_attention=True)
+        assert_trees_close(run("metal", padded), run("cpu", wide), rtol=1e-4)
+    """)
+
+
+def test_failures_of_the_upstream_suite_match_cpu():
+    """Programs of JAX's own tests that failed to compile or to run: a clamp
+    of bfloat16, bit casts that join bytes into 16-bit elements, cumulative
+    sums and products of complex numbers, decompositions of an empty batch
+    and of matrices LAPACK does not converge on, and a bfloat16 table."""
+    _check("""
+        import jax, jax.numpy as jnp, ml_dtypes, numpy as np
+        from jax import lax
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        bf = lambda *s: rng.normal(size=s).astype(ml_dtypes.bfloat16)
+        c = lambda *s: (rng.normal(size=s) + 1j * rng.normal(size=s)).astype(np.complex64)
+        half = np.array(0.5, ml_dtypes.bfloat16)
+        table = np.array([1.5, -2.25, np.inf, 3e-5, 0.1], ml_dtypes.bfloat16)
+        bytes_ = rng.integers(0, 255, (4, 2)).astype(np.uint8)
+        assert_matches_cpu(lambda lo, x, hi: (lax.clamp(lo, x, hi), lax.clamp(-half, x, half)),
+                           bf(4), bf(4), bf(4))
+        assert_matches_cpu(lambda x: x * jnp.asarray(table), bf(5))
+        for dtype in (np.float16, np.int16, np.uint16, ml_dtypes.bfloat16):
+            assert_matches_cpu(lambda x: lax.bitcast_convert_type(x, dtype), bytes_, exact=True)
+        assert_matches_cpu(lambda x: x.byteswap(), rng.normal(size=5).astype(np.float16), exact=True)
+        assert_matches_cpu(lambda z: (jnp.cumsum(z, 0), jnp.cumsum(z, 1), jnp.prod(z, 1), jnp.prod(z)),
+                           c(4, 6), rtol=5e-5)
+        assert_matches_cpu(lambda a: jax.scipy.linalg.lu(a), np.zeros((0, 3, 3), np.float32))
+        nans = np.full((3, 3), np.nan, np.float32)
+        for fn in (jnp.linalg.svd, lambda a: jnp.linalg.svd(a, compute_uv=False), jnp.linalg.eigh):
+            got = jax.jit(fn)(jax.device_put(nans, jax.devices("metal")[0]))
+            assert all(np.isnan(np.asarray(x)).all() for x in jax.tree.leaves(got))
+    """)
+
+
+def test_special_values_of_elementary_functions_match_cpu():
+    """Zeros of either sign, large arguments, infinities and NaNs through the
+    functions Metal's own forms get wrong: tanh past 44 and atan2 at zero are
+    NaN there, sin of a float16 100 is 0.03 off, clamp and the maximum lose a
+    NaN, and bfloat16 is no floating type to numpy."""
+    _check("""
+        import jax, jax.numpy as jnp, ml_dtypes, numpy as np
+        import jax.scipy.special as sp
+        from jax import lax
+        values = [0.0, -0.0, 1.0, -1.0, 0.5, -3.0, 20.0, 89.0, 100.0, -100.0, 1000.0, 1e-30,
+                  -1e-30, 1e30, -1e30, np.inf, -np.inf, np.nan]
+        unary = [jnp.tanh, jnp.sin, jnp.cos, jnp.tan, jnp.arccos, jnp.sign, jnp.isnan, sp.erf,
+                 jax.nn.softplus, lambda x: lax.clamp(-1.0, x.astype(jnp.float32), 1.0)]
+        binary = [jnp.arctan2, jnp.fmax, jnp.fmin, jnp.maximum, jnp.logaddexp]
+        metal, cpu = jax.devices("metal")[0], jax.devices("cpu")[0]
+        def check(fn, *args):
+            got, want = (np.asarray(jax.jit(fn)(*jax.device_put(args, d))) for d in (metal, cpu))
+            assert got.dtype == want.dtype
+            rtol = 2e-2 if args[0].dtype.itemsize == 2 else 2e-5
+            got, want = got.astype(np.float64), want.astype(np.float64)
+            np.testing.assert_allclose(got, want, rtol=rtol, atol=1e-37, err_msg=str((fn, args)))
+            zero = want == 0
+            np.testing.assert_array_equal(np.signbit(got[zero]), np.signbit(want[zero]), str(fn))
+        for dtype in (np.float32, np.float16, ml_dtypes.bfloat16):
+            x = np.array(values, dtype)
+            a, b = (m.reshape(-1) for m in np.meshgrid(x, x))
+            for fn in unary:
+                check(fn, x)
+            for fn in binary:
+                check(fn, a, b)
+    """)
+
+
+def test_elementary_functions_are_accurate_to_a_few_ulp():
+    """exp, log, pow, sqrt and tanh against float64: Metal's plain forms are
+    up to 60 ulp off under RELAXED math, and log near 1 loses every digit."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        rng = np.random.default_rng(0)
+        near_one = 1 + rng.uniform(-1e-3, 1e-3, 20000)
+        cases = [
+            (jnp.log, np.log, np.concatenate([np.exp(rng.uniform(-80, 80, 20000)), near_one])),
+            (jnp.exp, np.exp, rng.uniform(-80, 80, 40000)),
+            (jnp.sqrt, np.sqrt, np.exp(rng.uniform(-80, 80, 40000))),
+            (jnp.tanh, np.tanh, rng.uniform(-9, 9, 40000)),
+            (lambda x: jnp.power(x, 2.5), lambda x: x**2.5, np.exp(rng.uniform(-10, 10, 40000))),
+            (jax.nn.sigmoid, lambda x: 1 / (1 + np.exp(-x)), rng.uniform(-20, 20, 40000)),
+        ]
+        for fn, reference, x in cases:
+            x = x.astype(np.float32)
+            got = np.asarray(jax.jit(fn)(jax.device_put(x, jax.devices("metal")[0])))
+            want = reference(x.astype(np.float64))
+            ulp = np.abs(got - want) / np.spacing(np.abs(want).astype(np.float32))
+            assert ulp.max() <= 4, (fn, ulp.max(), x[ulp.argmax()])
+        x = jax.device_put(np.linspace(0.1, 8.9, 100, dtype=np.float32), jax.devices("metal")[0])
+        np.testing.assert_array_equal(jax.jit(jnp.tanh)(x), -jax.jit(jnp.tanh)(-x))
+    """)
+
+
+def test_wrong_values_of_the_upstream_suite_match_cpu():
+    """Programs of JAX's own tests that ran to other values: a search among
+    zeros of both signs, which RELAXED math does not tell apart, a scatter
+    whose window hangs over the edge, which XLA drops whole and jax's
+    gradient masks by that rule, and a generator drawing no bits."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        from jax import lax
+        from pjrt_tolerance import assert_matches_cpu
+        x = np.array([-np.inf, -1.0, 0.0, -0.0, 1.0, np.inf, np.nan, -np.nan], np.float32)
+        for method in ("sort", "scan", "compare_all"):
+            for side in ("left", "right"):
+                search = lambda a, v: jnp.searchsorted(a, v, side=side, method=method)
+                assert_matches_cpu(search, x, x)
+        rng = np.random.default_rng(0)
+        numbers = lax.ScatterDimensionNumbers(
+            update_window_dims=(1,), inserted_window_dims=(), scatter_dims_to_operand_dims=(0,))
+        operand, updates = rng.normal(size=10).astype("f4"), rng.normal(size=(3, 2)).astype("f4")
+        for indices in ([[3], [3], [8]], [[8], [9], [0]], [[9], [-1], [10]]):
+            for scatter in (lax.scatter_max, lax.scatter_add):
+                fn = lambda x, y: scatter(x, np.array(indices), y, numbers)
+                tangent = lambda x, y: jax.jvp(fn, (x, y), (jnp.ones_like(x), jnp.ones_like(y)))
+                assert_matches_cpu(fn, operand, updates)
+                assert_matches_cpu(tangent, operand, updates)
+        key = jax.device_put(np.array([3, 1, 4, 2], np.uint32), jax.devices("metal")[0])
+        np.testing.assert_array_equal(lax.rng_bit_generator(key, (0,))[0], key)
+    """)
+
+
+def test_complex_functions_and_linear_algebra_match_cpu():
+    """What the upstream suite found missing on complex numbers: expm1,
+    log1p, tanh, tan, sign, rsqrt, the logistic function, ranges and
+    convolutions, and LAPACK on the host, whose arrays are complex64 there."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        from jax import lax
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        c = lambda *s: (rng.normal(size=s) + 1j * rng.normal(size=s)).astype(np.complex64)
+        edge = np.array([0, 1, -1, 1j, -1j, 50 + 1j, -50 - 2j], np.complex64)
+        z = np.concatenate([c(40), c(8) * 1e-4, c(8) * 30, edge])
+        for fn in (jnp.expm1, jnp.log1p, jnp.tanh, jnp.sign):
+            assert_matches_cpu(fn, z, rtol=2e-5)
+        for fn in (jnp.tan, lax.rsqrt, lax.logistic, jnp.arctan, jnp.cosh):
+            assert_matches_cpu(fn, z[:48], rtol=2e-5)
+        assert_matches_cpu(lambda x: x * jnp.arange(x.shape[0], dtype=x.dtype), z)
+        assert_matches_cpu(jnp.convolve, c(50), c(7))
+        assert_matches_cpu(lambda a, b: jax.scipy.signal.convolve2d(a, b, mode="same"),
+                           c(12, 12), c(3, 3))
+        a, b = c(2, 5, 5), c(2, 5, 2)
+        h = a @ a.conj().swapaxes(-1, -2) + 5 * np.eye(5, dtype=np.complex64)
+        assert_matches_cpu(jnp.linalg.cholesky, h, rtol=1e-4)
+        assert_matches_cpu(jnp.linalg.solve, a, b, rtol=1e-4)
+        assert_matches_cpu(jnp.linalg.inv, a, rtol=1e-4)
+        assert_matches_cpu(jnp.linalg.det, a, rtol=1e-4)
+        assert_matches_cpu(lambda x: jnp.linalg.eigh(x)[0], h, rtol=1e-4)
+        assert_matches_cpu(lambda x: jnp.linalg.svd(x, compute_uv=False), a, rtol=1e-4)
+        assert_matches_cpu(lambda x: jnp.abs(jnp.linalg.qr(x)[1]), a, rtol=1e-4)
+        double = lambda x: jax.pure_callback(lambda v: v * 2j, jax.ShapeDtypeStruct(x.shape, x.dtype), x)
+        assert_matches_cpu(double, z, exact=True)
+        # Eigenvalues of a general matrix are complex for real input too.
+        for matrix in (rng.normal(size=(5, 5)).astype(np.float32), a, np.zeros((0, 3, 3), np.float32)):
+            assert_matches_cpu(jnp.linalg.eig, matrix, rtol=1e-4)
+        values, = jax.jit(jnp.linalg.eigvals)(
+            jax.device_put(np.full((3, 3), np.nan, np.float32), jax.devices("metal")[0])),
+        assert values.dtype == np.complex64 and np.isnan(np.asarray(values)).all()
+    """)
+
+
+def test_products_of_integers_presets_and_narrow_random_bits_match_cpu():
+    """Convolutions of integers and booleans sum their products exactly, a
+    dot's algorithm preset runs at the operands' precision, and random bits
+    of 8 and 16 bits are the low bits of 32-bit draws."""
+    _check("""
+        import jax, jax.numpy as jnp, ml_dtypes, numpy as np
+        from jax import lax
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        for dtype in (np.int32, np.uint8, np.int16, np.bool_):
+            x, y = (rng.integers(0, 5, n).astype(dtype) for n in (9, 4))
+            for mode in ("full", "same", "valid"):
+                convolve = lambda a, b: jnp.convolve(a, b, mode=mode, preferred_element_type=dtype)
+                assert_matches_cpu(convolve, x, y, exact=True)
+        image = rng.integers(-3, 3, (1, 8, 8, 2)).astype(np.int32)
+        kernel = rng.integers(-3, 3, (3, 3, 2, 4)).astype(np.int32)
+        layout = ("NHWC", "HWIO", "NHWC")
+        assert_matches_cpu(
+            lambda a, b: lax.conv_general_dilated(a, b, (2, 1), "SAME", dimension_numbers=layout),
+            image, kernel, exact=True)
+        assert_matches_cpu(
+            lambda a, b: lax.conv_general_dilated(a, b[:, :, :1], (1, 1), "VALID",
+                                                  feature_group_count=2, dimension_numbers=layout),
+            image, kernel, exact=True)
+        metal = jax.devices("metal")[0]
+        presets = [("F32_F32_F32", np.float32), ("F16_F16_F32", np.float16),
+                   ("F16_F16_F16", np.float16), ("BF16_BF16_F32", ml_dtypes.bfloat16),
+                   ("BF16_BF16_F32_X3", np.float32), ("TF32_TF32_F32", np.float32)]
+        for preset, dtype in presets:
+            a, b = rng.normal(size=(3, 4)).astype(dtype), rng.normal(size=(4, 3)).astype(dtype)
+            got = jax.jit(lambda a, b: lax.dot(a, b, precision=preset))(*jax.device_put((a, b), metal))
+            assert got.dtype == dtype
+            np.testing.assert_allclose(np.asarray(got).astype(np.float64),
+                                       a.astype(np.float64) @ b.astype(np.float64),
+                                       atol=3e-2 if np.dtype(dtype).itemsize == 2 else 1e-5)
+        # Operands of two floating types, as the gradient of a widening product has.
+        wide, narrow = rng.normal(size=(3, 4)).astype(np.float32), rng.normal(size=(4, 3))
+        for dtype in (np.float16, ml_dtypes.bfloat16):
+            mixed = lambda a, b: lax.dot(a, b, preferred_element_type=np.float32)
+            assert_matches_cpu(mixed, wide, narrow.astype(dtype), rtol=1e-2)
+        key = jax.device_put(np.array([3, 1, 4, 2], np.uint32), metal)
+        for dtype in (np.uint8, np.uint16):
+            bits = np.asarray(jax.jit(lambda k: lax.rng_bit_generator(k, (100000,), dtype=dtype)[1])(key))
+            assert bits.dtype == dtype
+            assert abs(bits.mean() / np.iinfo(dtype).max - 0.5) < 0.01
+            assert len(np.unique(bits)) > min(250, np.iinfo(dtype).max // 2)
+    """)
+
+
+def test_sorts_of_too_many_operands_are_unimplemented():
+    result = _run("""
+        import jax, jax.numpy as jnp, numpy as np
+        keys = [np.arange(8, dtype=np.float32)] * 17
+        jax.jit(lambda *k: jnp.lexsort(k))(*jax.device_put(keys, jax.devices("metal")[0]))
+    """)
+    assert result.returncode != 0
+    assert "UNIMPLEMENTED: metal: stablehlo.sort of 17 operands, over 15" in result.stderr
+
+
+def test_complex_arithmetic_matches_cpu():
+    """Complex tensors are pairs of floats to the compiler: arithmetic, the
+    elementary functions, structural ops, sums, products of matrices,
+    constants, and carries of a loop agree with the CPU backend, and arrays
+    keep their complex type across the device."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        from jax import lax
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        c = lambda *shape: (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+        r = lambda *shape: rng.normal(size=shape).astype(np.float32)
+        table = np.array([1 + 2j, 3 - 1j, 0.5j], np.complex64)
+        cases = [
+            (lambda z: z, c(5)),
+            (lambda z, w: (z + w, z * w, z - w, -z, z / w, z == w, z != w, z == z), c(4, 3), c(4, 3)),
+            (lambda z: z * (2.0 + 1j) + jnp.asarray(table) + np.complex64(np.inf), c(3)),
+            (lambda z: (z.real, z.imag, jnp.abs(z), jnp.conj(z), jnp.angle(z), jnp.isfinite(z)), c(7)),
+            (lambda z: jnp.abs(z), np.array([0, 3e30 + 4e30j, np.inf + 1j, 1e-30j], np.complex64)),
+            (lambda x, y: (x + 1j * y, lax.complex(x, y), jnp.exp(1j * x)), r(6), r(6)),
+            (lambda z: (jnp.exp(z), jnp.log(z), jnp.sqrt(z), jnp.sin(z), jnp.cos(z), z**2, z**1.5), c(9)),
+            (lambda z: jnp.sqrt(z), np.array([0, -4, 4, -1j, 1j, -3 + 0j], np.complex64)),
+            (lambda z: (z.T, z.reshape(-1)[::-1], jnp.concatenate([z, z[:1]]), jnp.pad(z, 1),
+                        z[1:, ::2], jnp.where(z.real > 0, z, 0), z.sum(), z.sum(0), z.mean(1),
+                        z[jnp.array([3, 0])], z.at[1, 2].set(1j), z.astype(np.complex64)), c(4, 6)),
+            (lambda a, b: (a @ b, jnp.einsum("ij,kj->ik", a, jnp.conj(a)), jnp.vdot(a, a)), c(8, 5), c(5, 7)),
+            (lambda z: lax.fori_loop(0, 5, lambda i, w: w * w / (1.0 + jnp.abs(w)) + z, z), c(6)),
+            (lambda x: x.astype(np.complex64) * 1j, np.arange(5, dtype=np.int32)),
+        ]
+        for fn, *args in cases:
+            got = assert_matches_cpu(fn, *args, rtol=2e-5)
+        z = jax.device_put(c(3, 2), jax.devices("metal")[0])
+        assert z.dtype == np.complex64 and z.shape == (3, 2)
+    """)
+
+
+def test_fourier_transforms_match_cpu():
+    """stablehlo.fft as stored Stockham passes: powers of two, lengths that
+    take Bluestein's convolution, primes among them, several axes, real
+    transforms and their inverses, and gradients through them."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        c = lambda *shape: (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+        r = lambda *shape: rng.normal(size=shape).astype(np.float32)
+        cases = [
+            (lambda a, b, d: (jnp.fft.fft(a), jnp.fft.fft(b), jnp.fft.fft(d)), c(1), c(2), c(3)),
+            (lambda z: (jnp.fft.fft(z), jnp.fft.ifft(z), jnp.fft.fft(z, axis=0)), c(3, 64)),
+            (lambda z: (jnp.fft.fft(z), jnp.fft.ifft(z)), c(2, 100)),
+            (lambda z: jnp.fft.fft(z), c(97)),
+            (lambda z: (jnp.fft.fft2(z), jnp.fft.ifftn(z)), c(2, 16, 12)),
+            (lambda x: (jnp.fft.rfft(x), jnp.fft.rfft2(x), jnp.fft.fft(x)), r(6, 10)),
+            (lambda x: (jnp.fft.rfft(x), jnp.fft.rfftn(x)), r(3, 5, 7)),
+            (lambda z: (jnp.fft.irfft(z), jnp.fft.irfft(z, n=9), jnp.fft.irfft2(z)), c(4, 6)),
+            (lambda x: jnp.fft.irfft(jnp.fft.rfft(x) * 2.0, n=50), r(50)),
+            (jax.grad(lambda x: jnp.sum(jnp.abs(jnp.fft.rfft(x * x)) ** 2)), r(32)),
+            (jax.grad(lambda x: jnp.sum(jnp.fft.fft2(x + 0j).real ** 3)), r(6, 9)),
+            (lambda z: jnp.fft.fft(z), c(2, 4096)),
+        ]
+        for fn, *args in cases:
+            assert_matches_cpu(fn, *args, rtol=5e-5)
+    """)
+
+
+def test_sam2_production_steps_match_cpu():
+    """The Streuobst production step of examples/sam2 with random weights:
+    the encoder trains through two decoder passes, the second prompted with
+    a click sampled on the device and the first logits, under AdamW with
+    layer decay and gradient clipping. Three steps on a batch with an empty
+    tile agree with the CPU backend, losses and clicks alike."""
+    _check("""
+        import jax, numpy as np
+        from pjrt_tolerance import assert_matches_cpu, assert_trees_close
+        from sam2.model import Sam2Config, init_params
+        from sam2.streuobst import (Recipe, make_production_step, optimizer_init,
+                                    sample_click, split_params, synthetic_batch)
+        config = Sam2Config(image_size=128)
+        images, masks = synthetic_batch(2, 128)
+        key = np.asarray(jax.random.key_data(jax.random.key(0)))
+        rng = np.random.default_rng(0)
+        targets, predictions = rng.random((2, 3, 128, 128)) > 0.5
+        predictions[1] = targets[1]
+        assert_matches_cpu(sample_click, key, targets, predictions, exact=True)
+
+        def run(device):
+            with jax.default_device(jax.devices(device)[0]):
+                trainable, frozen = split_params(init_params(config, seed=0))
+                step = jax.jit(make_production_step(frozen, config, Recipe(), trainable))
+                state, losses = (trainable, optimizer_init(trainable)), []
+                for _ in range(3):
+                    *state, loss = step(*state, key, images, masks)
+                    losses.append(loss)
+                return losses
+
+        # The weights are not compared: Adam moves an element whose gradient
+        # is at rounding level by the learning rate, in either direction.
+        assert_trees_close(run("metal"), run("cpu"), rtol=1e-3)
+    """)
+
+
+def test_updates_reading_a_shared_output_stay_within_the_buffer_limit():
+    """Every output reads a clipping factor made from all forty inputs, and
+    one output is an operand of the next: the kernels are split to Metal's 31
+    buffers although that operand has a buffer already."""
+    _check("""
+        import jax, jax.numpy as jnp, numpy as np
+        from pjrt_tolerance import assert_matches_cpu
+        rng = np.random.default_rng(0)
+        grads = [rng.standard_normal((3 + i % 5, 4), np.float32) for i in range(40)]
+
+        def update(grads):
+            norm = jnp.sqrt(sum(jnp.sum(g * g) for g in grads))
+            clip = jnp.minimum(1.0, 0.1 / (norm + 1e-6))
+            first = [0.9 * g + 0.1 * g * clip for g in grads]
+            second = [g - m / (jnp.sqrt(m * m) + 1e-8) for g, m in zip(grads, first)]
+            return first, second
+
+        assert_matches_cpu(update, grads, rtol=1e-5)
     """)
 
 
@@ -1806,6 +2153,7 @@ def test_recognized_attention_and_normalizations_match_cpu():
             "scaled": (lambda q, k, v: attention(q, k, v, 0.125), *(normal(3, 256, 64) for _ in range(3))),
             "more keys than queries": (attention, normal(2, 128, 96), normal(2, 512, 96), normal(2, 512, 96)),
             "32-row query tiles": (attention, normal(4, 96, 32), normal(4, 688, 32), normal(4, 688, 32)),
+            "heads of 56": (lambda q, k, v: attention(q, k, v, 56 ** -0.5), *(normal(8, 256, 56) for _ in range(3))),
             "transposed layout": (layout, *(normal(1, 256, 4, 64) for _ in range(3))),
             "large scores": (lambda q, k, v: attention(q, k, v, 50.0), *(normal(2, 256, 32) for _ in range(3))),
             "fused operands": (lambda q, k, v: attention(jnp.tanh(q) + 1, k * 2, v - k), *(normal(2, 256, 32) for _ in range(3))),

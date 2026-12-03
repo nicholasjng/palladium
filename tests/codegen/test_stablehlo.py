@@ -16,7 +16,14 @@ from jaxlib.mlir.dialects import stablehlo
 from palladium.device import prefers_simdgroup_matrix
 from palladium.stablehlo import Branch, HostCall, UnsupportedProgram, compile_program
 from palladium.stablehlo.graph import Op, Parameter, host_call
-from palladium.stablehlo.program import RELAXED, SAFE, Launch, Program, Slot, share_storage
+from palladium.stablehlo.program import (
+    ARENA_ALIGNMENT,
+    SAFE,
+    Launch,
+    Program,
+    Slot,
+    share_storage,
+)
 from palladium.stablehlo.schedule import (
     Product,
     Scheduler,
@@ -27,10 +34,10 @@ from palladium.stablehlo.schedule import (
 from palladium.stablehlo.term import Term, delinear, linear
 
 
-def _compile(fn, *shapes, dtype=np.float32, version="1.0.0"):
+def _compile(fn, *shapes, dtype=np.float32, version="1.0.0", share=True):
     lowered = jax.jit(fn).lower(*(jax.ShapeDtypeStruct(s, dtype) for s in shapes))
     text = str(lowered.compiler_ir("stablehlo"))
-    return compile_program(stablehlo.serialize_portable_artifact_str(text, version))
+    return compile_program(stablehlo.serialize_portable_artifact_str(text, version), share)
 
 
 def test_one_kernel_per_output_element_count():
@@ -89,8 +96,30 @@ def test_guarded_index_maps_fuse():
 
 
 def test_rejects_unsupported_ops():
-    with pytest.raises(UnsupportedProgram, match="complex"):
-        _compile(lambda x: jnp.fft.fft(x).real, (4, 4))
+    with pytest.raises(UnsupportedProgram, match="sort on complex numbers"):
+        _compile(lambda x: jnp.sort(x + 0j).real, (4, 4))
+
+
+def test_complex_values_are_pairs_of_floats_to_the_kernels():
+    """A complex parameter and result keep their type and shape as slots;
+    no kernel declares anything but floats for them."""
+    program = _compile(lambda z: (z * jnp.conj(z) + 1j, z.imag), (4, 3), dtype=np.complex64)
+    product, imaginary = (program.slots[o] for o in program.outputs)
+    assert (program.slots[0].dtype, program.slots[0].shape) == (np.complex64, (4, 3))
+    assert (product.dtype, product.shape) == (np.complex64, (4, 3))
+    assert (imaginary.dtype, imaginary.shape) == (np.float32, (4, 3))
+    assert all("float2" not in launch.source for launch in program.launches)
+
+
+def test_fourier_transform_is_a_stored_pass_per_factor_of_two():
+    """Fused, every pass would read two elements of the one before: 2^k reads
+    per element after k passes. Stored, 4096 elements take twelve launches
+    that read two elements each, and a length of 100 two transforms of 256."""
+    program = _compile(jnp.fft.fft, (3, 4096), dtype=np.complex64)
+    assert len(program.launches) == 12
+    assert max(len(launch.source) for launch in program.launches) < 4000
+    program = _compile(jnp.fft.fft, (100,), dtype=np.complex64)
+    assert 16 <= len(program.launches) <= 18
 
 
 def test_integer_dot_is_a_reduction_over_products():
@@ -262,11 +291,11 @@ def test_empty_dot_never_reads_inputs():
     assert launch.slots == (program.outputs[0],)
 
 
-def test_dot_explicit_algorithm_is_rejected():
-    with pytest.raises(UnsupportedProgram, match="explicit algorithms"):
+def test_dot_algorithm_on_float64_is_rejected():
+    with pytest.raises(UnsupportedProgram, match="algorithms on"):
         _compile(
             lambda a, b: lax.dot_general(
-                a, b, (((1,), (0,)), ((), ())), precision=lax.DotAlgorithmPreset.F32_F32_F32
+                a, b, (((1,), (0,)), ((), ())), precision=lax.DotAlgorithmPreset.F64_F64_F64
             ),
             (16, 16),
             (16, 16),
@@ -313,9 +342,11 @@ def test_cond_materializes_reductions_before_selection():
 
 
 def test_unsupported_op_in_case_is_not_silently_discarded():
-    with pytest.raises(UnsupportedProgram, match="complex"):
+    with pytest.raises(UnsupportedProgram, match="sort on complex numbers"):
         _compile(
-            lambda x: lax.cond(x[0] > 0, lambda y: y.sum(), lambda y: jnp.fft.fft(y).real.sum(), x),
+            lambda x: lax.cond(
+                x[0] > 0, lambda y: y.sum(), lambda y: jnp.sort(y + 0j).real.sum(), x
+            ),
             (8,),
         )
 
@@ -492,9 +523,9 @@ def test_short_reductions_fold_into_their_consumers():
 
     [launch] = _compile(fn, (3, 4)).launches
     assert launch.grid == 12 and launch.threadgroup == 0
-    assert launch.math_mode == RELAXED  # a float maximum keeps its NaN rules
+    assert launch.math_mode == SAFE  # a float maximum keeps its NaN rules
     [launch] = _compile(lambda x: (x * 2).sum(-1) + 1, (5, 16)).launches
-    assert launch.grid == 5 and launch.math_mode == RELAXED
+    assert launch.grid == 5 and launch.math_mode == SAFE
     assert launch.source.count("b0[") == 16
     assert [launch.function[:6] for launch in _compile(lambda x: x.sum(-1), (5, 17)).launches] == [
         "reduce"
@@ -534,7 +565,7 @@ def test_transposed_convolutions_skip_the_dilation_zeros():
         )
     )
     program = compile_program(
-        jax.export.export(up, platforms=["metal"])(x, w).mlir_module_serialized
+        jax.export.export(up, platforms=["metal"])(x, w).mlir_module_serialized, share=False
     )
     largest = max(int(np.prod(slot.shape)) for slot in program.slots)
     assert largest == 2 * 128 * 128 * 8  # the output; patches are the input's size
@@ -545,7 +576,8 @@ def test_long_contractions_with_few_tiles_split_k():
     program = compile_program(
         jax.export.export(jax.jit(lambda a, b: a @ b), platforms=["metal"])(
             a, a.update(shape=(8192, 64))
-        ).mlir_module_serialized
+        ).mlir_module_serialized,
+        share=False,
     )
     names = [launch.function for launch in program.launches]
     assert names.count("gemm") == 1 and any(n.startswith("split_k_sum") for n in names)
@@ -554,11 +586,11 @@ def test_long_contractions_with_few_tiles_split_k():
 
 
 def test_elementwise_kernels_keep_nans():
-    """Fused kernels run RELAXED, which keeps `x - x` a NaN for NaN and
+    """Fused kernels run SAFE, which keeps `x - x` a NaN for NaN and
     infinite x, and a float compared with itself (how JAX spells isnan) is
     `isnan`, which no math mode folds away."""
     [launch] = _compile(lambda x: (jnp.isnan(x), lax.eq(x, x), x - x), (4,)).launches
-    assert launch.math_mode == RELAXED
+    assert launch.math_mode == SAFE
     assert launch.source.count("isnan(") == 2
     # Comparing two different values stays a comparison.
     [launch] = _compile(lambda x, y: x != y, (4,), (4,)).launches
@@ -681,10 +713,33 @@ def test_index_terms_fold_constants_and_know_their_names():
 def test_index_terms_parenthesize_only_where_binding_requires():
     i, k = Term.name("i"), Term.name("k")
     assert (i * 4 + 3).text == "i * 4u + 3u" and str(i * 4 + 3) == "(i * 4u + 3u)"
-    assert ((i + 1) * 2).text == "(i + 1u) * 2u"
+    assert ((i + k) * 2).text == "(i + k) * 2u"
     assert (5 - (i - k)).text == "5u - (i - k)" and (i - k * 2).text == "i - k * 2u"
     assert (i // 6 % 5 * 2).text == "i / 6u % 5u * 2u"  # left to right, as C parses it
     assert str(i) == "i" and str(Term.constant(3)) == "3u"
+
+
+def test_index_terms_fold_their_constant_part():
+    """Sums keep one constant, so a read reached by two paths is spelled once."""
+    i, k = Term.name("i"), Term.name("k")
+    assert (i + 1 + 2).text == (i + 2 + 1).text == "i + 3u"
+    assert (i + 1 - 1) is i and (i - 3 + 1).text == "i - 2u"
+    assert ((i + 1) * 2).text == "i * 2u + 2u"
+    assert ((i + 1) + (k + 2)).text == "i + k + 3u" and ((i + 1) - (k + 3)).text == "i - k - 2u"
+    assert ((i + 1) // 4).text == "(i + 1u) / 4u"
+
+
+def test_iterated_stencil_reads_each_element_once():
+    """A stencil applied n times reads 2n + 1 elements; its shifts add up in
+    different orders, which must not make them different reads."""
+
+    def fn(x):
+        for _ in range(8):
+            x = x[2:] + 2.0 * x[1:-1] + x[:-2]
+        return x
+
+    [launch] = _compile(fn, (64,)).launches
+    assert launch.source.count("b0[") == 17
 
 
 @pytest.mark.parametrize("shape", [(3, 4), (2, 1, 5), (1, 1), (7,), ()])
@@ -772,7 +827,7 @@ def test_host_calls_with_effects_run_without_readers_and_in_order():
     assert names == ["first", "second"]
 
 
-def test_intermediates_with_disjoint_lifetimes_share_storage():
+def test_intermediates_with_disjoint_lifetimes_share_an_arena():
     f32 = np.dtype(np.float32)
     slots = [
         Slot("parameter", f32, (8,)),
@@ -786,10 +841,49 @@ def test_intermediates_with_disjoint_lifetimes_share_storage():
     ]
     steps += [Launch("", "k", (3, 5), 4), Launch("", "k", (5, 4), 8)]
     program = share_storage(Program(slots, steps, [4]))
-    # Slot 3 reuses slot 1, which nothing reads after the second step; the
-    # output and the slot of another size keep their own.
-    assert [step.slots for step in program.launches] == [(0, 1), (1, 2), (2, 1), (1, 4), (4, 3)]
-    assert len(program.slots) == 5 and program.outputs == [3]
+    # The parameter and the output keep their slots; the four intermediates
+    # live in one arena of two ranges, since at most two are alive at a time.
+    page = ARENA_ALIGNMENT
+    assert program.slots[:2] == [slots[0], slots[4]] and program.outputs == [1]
+    assert (program.slots[2].dtype, program.slots[2].shape) == (np.uint8, (2 * page,))
+    assert [step.slots for step in program.launches] == [(0, 2), (2, 2), (2, 2), (2, 2), (2, 1)]
+    assert [step.offsets for step in program.launches] == [
+        (),
+        (0, page),
+        (page, 0),
+        (0, page),
+        (page, 0),
+    ]
+
+
+def test_arena_ranges_alive_together_never_overlap():
+    """Random lifetimes and sizes: the plan is valid, and no arena is longer
+    than the limit."""
+    rng = np.random.default_rng(0)
+    u8 = np.dtype(np.uint8)
+    for limit in (1 << 62, 40 * ARENA_ALIGNMENT):
+        sizes = [int(n) for n in rng.integers(1, 20 * ARENA_ALIGNMENT, 60)]
+        slots = [Slot("fresh", u8, (n,)) for n in sizes]
+        steps: list = []
+        for s in range(60):
+            others = [int(o) for o in rng.integers(max(0, s - 6), s + 1, 3)]
+            steps.append(Launch("", "k", (*others, s), 1))
+        program = share_storage(Program(slots, steps, []), limit)
+        assert all(slot.shape[0] <= limit for slot in program.slots)
+        alive: dict[int, tuple[int, int, int]] = {}  # original slot to its range
+        last = {s: k for k, step in enumerate(steps) for s in step.slots}
+        for k, (before, after) in enumerate(zip(steps, program.launches, strict=True)):
+            offsets = after.offsets or (0,) * len(after.slots)
+            for s, arena, offset in zip(before.slots, after.slots, offsets, strict=True):
+                assert alive.setdefault(s, (arena, offset, offset + sizes[s])) == (
+                    arena,
+                    offset,
+                    offset + sizes[s],
+                )
+            ranges = sorted(alive.values())
+            for (a, _, stop), (b, start, _) in itertools.pairwise(ranges):
+                assert a != b or stop <= start
+            alive = {s: r for s, r in alive.items() if last[s] > k}
 
 
 def test_slots_of_a_host_driven_loop_live_for_all_of_it():
@@ -800,15 +894,19 @@ def test_slots_of_a_host_driven_loop_live_for_all_of_it():
         Launch("", "k", (1, 2), 8),
         Launch("", "k", (2, 3), 8),
     ]
-    looped = Program(slots, [*steps, Branch(None, -3), Launch("", "k", (3, 1), 8)], [1])
-    assert share_storage(looped) is looped
-    assert len(share_storage(Program(slots, [*steps, Launch("", "k", (3, 0), 8)], [])).slots) == 3
+    # Bound around the loop's back edge, slots 1 to 3 are alive together.
+    looped = share_storage(
+        Program(slots, [*steps, Branch(None, -3), Launch("", "k", (3, 1), 8)], [1])
+    )
+    assert [step.offsets for step in looped.launches[1:3]] == [(), (0, ARENA_ALIGNMENT)]
+    straight = share_storage(Program(slots, [*steps, Launch("", "k", (3, 0), 8)], []))
+    assert straight.slots[-1].shape == (2 * ARENA_ALIGNMENT,)
 
 
 def test_long_cumulative_reductions_run_in_blocks():
     """Block totals, the totals before each block, then each element from its
     block's start; a short axis folds its windows in one kernel."""
-    program = _compile(lambda x: jnp.cumsum(x, axis=1), (3, 1000))
+    program = _compile(lambda x: jnp.cumsum(x, axis=1), (3, 1000), share=False)
     assert len(program.launches) == 3
     assert [math.prod(program.slots[launch.slots[-1]].shape) for launch in program.launches] == [
         3 * 63,
@@ -912,7 +1010,7 @@ def test_other_graphs_are_scheduled_as_written(fn):
 
 
 def test_attention_too_small_or_ragged_for_the_kernel_stays_plain():
-    for shape in [(4, 48, 32), (4, 250, 32), (4, 256, 24)]:
+    for shape in [(4, 48, 32), (4, 250, 32), (4, 256, 20)]:
         program = _compile(_attention, shape, shape, shape)
         assert "attention" not in [step.function for step in program.launches], shape
 
