@@ -20,39 +20,36 @@ def _as_tuple(value: Any) -> tuple[Any, ...]:
 
 
 def with_vjp(forward: Callable, backward: Callable, *, residuals: int = 0) -> Callable:
-    """Attach an explicit reverse-mode derivative to a forward callable.
+    """Attach a reverse-mode derivative to a forward function.
 
     Parameters
     ----------
     forward : callable
-        JAX-compatible forward function accepting positional primals and returning one
-        array or a tuple of outputs.
+        Takes positional arrays and returns an array or a flat tuple of arrays.
     backward : callable
-        Receives the original primals, saved residual outputs, then one cotangent per
-        public output. Returns one cotangent per primal in the same order.
+        Takes the primals, the residuals, then one cotangent per public output,
+        and returns one cotangent per primal.
     residuals : int, optional
-        Number of trailing forward outputs to save for the backward pass and hide from
-        the public result. Defaults to zero.
+        Number of trailing `forward` outputs passed to `backward` and hidden
+        from the caller. Default 0.
 
     Returns
     -------
     callable
-        Function decorated with ``jax.custom_vjp``. With residuals, one remaining public
-        output is unwrapped from its tuple.
+        `forward` under ``jax.custom_vjp``. A single public output is returned
+        bare, not as a tuple.
 
     Raises
     ------
     ValueError
-        ``residuals`` is negative, or at call time leaves no public forward outputs.
+        `residuals` is negative or, at call time, leaves no public output.
     TypeError
-        The backward callable returns the wrong number of input cotangents.
+        `backward` returns the wrong number of cotangents.
 
     Notes
     -----
-    Forward and backward may be Pallas, FFI, or ordinary JAX callables. This supplies
-    reverse mode only; JAX forward-mode differentiation through ``custom_vjp`` is
-    unsupported. The calling convention expects arrays or flat tuples of outputs; arbitrary
-    output pytrees are not flattened.
+    Reverse mode only. `forward` and `backward` may be Pallas, FFI or plain JAX
+    functions.
     """
     if residuals < 0:
         raise ValueError("residuals must be nonnegative")

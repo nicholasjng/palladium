@@ -29,7 +29,12 @@ __all__ = [
 
 
 class MathMode(enum.StrEnum):
-    """How much freedom the Metal compiler has to rewrite floating-point arithmetic."""
+    """How freely the Metal compiler may rewrite floating-point arithmetic.
+
+    SAFE keeps IEEE semantics, which compensated arithmetic needs. RELAXED
+    reassociates and approximates but keeps NaNs and infinities. FAST, Metal's
+    default, also assumes finite operands.
+    """
 
     #: IEEE semantics; compensated arithmetic needs it.
     SAFE = "safe"
@@ -41,46 +46,38 @@ class MathMode(enum.StrEnum):
 
 @dataclasses.dataclass(frozen=True)
 class CompilerParams(pl.CompilerParams):
-    """Configure Metal emission and launch options for either Palladium entry point.
+    """Emission and launch options of a Palladium kernel.
+
+    Pass as ``compiler_params`` to ``pl.pallas_call`` or ``metal_call``.
 
     Attributes
     ----------
     dot_general : {"auto", "default", "tensorops", "simdgroup"}, optional
-        Default "auto" attempts cooperative lowering for dots on a 2D or 3D grid and
-        falls back if recognition fails. "default" forces primitive emission.
-        "tensorops" requires cooperative lowering for kernels containing dots.
-        "simdgroup" also requires it, and emits tiled matmuls and attention with
-        `simdgroup_matrix` instead of Metal 4 `matmul2d` where the tile shape allows.
-        "auto" makes that choice by GPU family.
+        How dots lower. "auto" (default) uses a cooperative lowering on a 2D or 3D
+        grid where one is recognized, choosing `matmul2d` or `simdgroup_matrix`
+        by GPU family. "default" forces primitive emission. "tensorops" requires
+        the cooperative lowering, "simdgroup" requires it with `simdgroup_matrix`.
     program : {"thread", "threadgroup"}, optional
-        "thread" (default) runs each Pallas program as one Metal thread, or
-        one threadgroup when a dot lowers cooperatively. "threadgroup" runs
-        each program as one threadgroup of rows (`emit/threadgroup.py`);
-        kernels it cannot lower raise EmitError.
-    threadgroup : int, tuple of int, or None, optional
-        One to three positive dimensions, or None for runtime selection. Cooperative
-        kernels fix their own size and reject mismatches.
+        "thread" (default) runs each program as one Metal thread, or as one
+        threadgroup when a dot lowers cooperatively. "threadgroup" runs each
+        program as one threadgroup of rows.
+    threadgroup : int, tuple of int or None, optional
+        One to three positive dimensions; None lets the runtime choose.
+        Cooperative kernels fix their own and reject another.
     math_mode : MathMode or str, optional
-        FAST by default; RELAXED and SAFE are available on both entry points. A
-        mode's value, such as "safe", is converted.
+        FAST by default. Compensated arithmetic needs SAFE.
     dimension_semantics : tuple of str or None, optional
-        "parallel" or "arbitrary" per grid axis, as Mosaic's parameter of that name.
-        Only read for a kernel that keeps values in scratch between programs: the
-        axes not marked "parallel" then run in order inside one thread.
+        "parallel" or "arbitrary" per grid axis, as in Mosaic. Read only for
+        kernels that keep scratch between programs: axes not marked "parallel"
+        run in order in one thread.
     BACKEND : str
-        Pallas backend identifier, "palladium"; leave this at its default.
+        Pallas backend name; leave at its default.
 
     Raises
     ------
     ValueError
-        The dot policy, program scope or math mode is unknown, or threadgroup
-        dimensions are not one to three positive integers.
-
-    Notes
-    -----
-    Device thread limits and cooperative group compatibility are checked later. FAST permits
-    floating-point reassociation and approximations; compensated arithmetic requires SAFE.
-    Requesting "tensorops" on a kernel without a dot still uses primitive emission.
+        An option value is unknown, or `threadgroup` is not one to three positive
+        integers.
     """
 
     BACKEND: str = "palladium"

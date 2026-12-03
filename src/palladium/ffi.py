@@ -79,34 +79,33 @@ _CACHE_SIZE = 256
 
 
 class FfiCallable:
-    """Specialize a Pallas kernel by input shape and dispatch it through CPU FFI.
+    """A Pallas kernel dispatched to Metal through CPU FFI, specialized per input signature.
+
+    Build one with ``metal_call`` or ``plmtl.kernel``.
 
     Parameters
     ----------
     staged : callable
-        The Pallas call to trace: a ``pl.pallas_call`` or ``pl.kernel`` callable.
+        The ``pl.pallas_call`` or ``pl.kernel`` callable to trace.
     interpret : callable
         The same call with ``interpret=True``.
     params : CompilerParams or None
-        Palladium compiler options; None uses the defaults. Prefer ``metal_call``
-        or ``plmtl.kernel`` as the constructor.
+        Compiler options; None for the defaults.
 
     Attributes
     ----------
     interpret : callable
-        The same Pallas call with ``interpret=True``; provides an interpreter reference
-        without native Metal dispatch.
+        The interpreter reference, which needs no Metal device.
 
     Raises
     ------
     TypeError
-        The compiler options are not ``CompilerParams``.
+        `params` is not a ``CompilerParams``.
 
     Notes
     -----
-    A bounded per-instance LRU caches specifications and MSL for up to 256 input shape/dtype
-    signatures. Native pipeline compilation has a separate cache. The CPU FFI call has no
-    automatic JVP or transpose rule; pair it with a backward callable through ``with_vjp``.
+    Specifications and MSL are cached for up to 256 input signatures; compiled
+    pipelines are cached natively. Differentiation needs ``with_vjp``.
     """
 
     def __init__(self, staged: Callable, interpret: Callable, params: CompilerParams | None):
@@ -138,37 +137,35 @@ class FfiCallable:
         return spec, msl, launch_attributes(spec, msl, params)
 
     def explain(self, *args) -> KernelDiagnostics:
-        """Report launch geometry, declared storage, and source size without Metal compilation.
+        """Report launch geometry and declared storage without compiling.
 
         Parameters
         ----------
         *args : array-like or jax.ShapeDtypeStruct
-            Input shape and dtype examples. Array contents are not read.
+            Inputs; only shapes and dtypes are read.
 
         Returns
         -------
         KernelDiagnostics
-            Geometry and storage estimates for the selected emitter and launch options.
+            Geometry and storage for these inputs and the callable's options.
 
         Raises
         ------
         DispatchError
             An input dtype is unsupported.
         TraceError
-            Tracing rejects the Pallas call.
+            Tracing rejects the call.
         EmitError
-            The kernel uses unsupported shapes, addressing, effects, or primitive
-            parameters.
+            The kernel uses unsupported shapes, addressing or primitive parameters.
         UnsupportedPrimitiveError
-            A staged primitive has no registered lowering rule.
+            A primitive has no lowering rule.
         ValueError
-            The explicit group is incompatible with cooperative emission.
+            The requested threadgroup does not fit the cooperative lowering.
 
         Notes
         -----
-        This retraces and emits rather than using the dispatch cache. Device queries may supply
-        limits; without a device, limits remain unknown. Declared storage is an estimate, not a
-        Metal compiler resource measurement.
+        Traces and emits anew on each call. Storage counts are declarations, not
+        measurements; limits are None without a Metal device.
         """
         check_dtypes(args)
         return explain_spec(
@@ -345,40 +342,40 @@ def pallas_lowering(ctx, *in_nodes, interpret: Any = False, **params):
 
 
 def metal_call(kernel: Callable, **pallas_kwargs) -> FfiCallable:
-    """Create a Pallas callable that dispatches Metal kernels from the JAX CPU backend.
+    """Wrap a Pallas kernel to run on Metal from the JAX CPU backend.
 
     Parameters
     ----------
     kernel : callable
-        Pallas kernel operating on Refs, with outputs written in place.
-    **pallas_kwargs : dict
-        Arguments for ``pl.pallas_call``, including required ``out_shape``, optional
-        grid, BlockSpecs, scratch, aliases, and ``compiler_params=CompilerParams(...)``.
-        Do not pass ``interpret``; use the returned ``interpret`` callable.
+        Pallas kernel over Refs, writing its outputs in place.
+    **pallas_kwargs
+        Keywords of ``pl.pallas_call``: ``out_shape`` (required), grid, BlockSpecs,
+        scratch, aliases, ``compiler_params=CompilerParams(...)``. Not
+        ``interpret``; use the result's ``interpret`` attribute.
 
     Returns
     -------
     FfiCallable
-        Callable accepting NumPy or JAX arrays and returning a JAX array, or a tuple for
-        multiple outputs. Supports ``jax.jit`` and ``jax.vmap``.
+        Takes NumPy or JAX arrays and returns a JAX array, or a tuple of them.
+        Works under ``jax.jit`` and ``jax.vmap``.
 
     Raises
     ------
     TypeError
-        ``compiler_params`` is not a Palladium ``CompilerParams`` instance.
-
-    Notes
-    -----
-    Tracing, dtype validation, and Metal compilation are deferred until use. This path
-    requires the native FFI library and a Metal device, but not the PJRT plugin. One
-    vmap level batches dispatches in one native call; outer levels run sequentially.
-    Gradients require an explicit backward implementation via ``with_vjp``. FAST math is the
-    default; use SAFE for compensated arithmetic and strict NaN or signed-zero behavior.
+        ``compiler_params`` is not a ``CompilerParams``.
 
     See Also
     --------
-    FfiCallable.explain : Inspect launch geometry and storage before dispatch.
-    with_vjp : Attach an explicit reverse-mode derivative.
+    FfiCallable.explain : Launch geometry and storage, without dispatch.
+    with_vjp : Attach a reverse-mode derivative.
+
+    Notes
+    -----
+    Tracing and compilation happen on first use, per input signature. Needs the
+    native FFI library and a Metal device, not the PJRT plugin. One ``vmap`` level
+    is one native call; outer levels run in sequence. There is no automatic
+    derivative. Math is FAST by default; pass ``MathMode.SAFE`` for strict NaN,
+    signed-zero and compensated arithmetic.
     """
     import jax.experimental.pallas as pl
 
