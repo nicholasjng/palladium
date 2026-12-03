@@ -204,19 +204,16 @@ def compile_graph(
     return Scheduler(parameters).compile(results, effects)
 
 
-def copy_source(dtype: np.dtype, gated: bool = False) -> tuple[str, str]:
-    """A kernel copying one buffer to another, and its name. Gated, it binds
-    a boolean scalar first and copies only if that is true."""
+def copy_source(dtype: np.dtype) -> tuple[str, str]:
+    """A kernel copying one buffer to another, and its name."""
     ctype = ctype_of(dtype)
-    name = f"copy_{'if_' if gated else ''}{ctype}"
-    flag = "    device const bool* flag [[buffer(0)]],\n" if gated else ""
-    first = int(gated)
+    name = f"copy_{ctype}"
     return (
         "#include <metal_stdlib>\nusing namespace metal;\n\n"
-        f"kernel void {name}(\n{flag}    device const {ctype}* b0 [[buffer({first})]],\n"
-        f"    device {ctype}* o0 [[buffer({first + 1})]],\n"
+        f"kernel void {name}(\n    device const {ctype}* b0 [[buffer(0)]],\n"
+        f"    device {ctype}* o0 [[buffer(1)]],\n"
         "    uint i [[thread_position_in_grid]]) {\n"
-        f"    {'if (flag[0]) ' if gated else ''}o0[i] = b0[i];\n}}\n"
+        "    o0[i] = b0[i];\n}\n"
     ), name
 
 
@@ -233,12 +230,6 @@ def content_named(source: str, name: str) -> tuple[str, str]:
     digest = hashlib.blake2b(source.replace(declaration, "").encode(), digest_size=8).digest()
     unique = f"{name.rsplit('_', 1)[0]}_{int.from_bytes(digest, 'big')}"
     return source.replace(declaration, f"kernel void {unique}("), unique
-
-
-# A loop the host drives runs this many iterations between two reads of its
-# condition, after 1, 1, 2 and 4: a short loop wastes little, and a long one
-# waits for the GPU once in eight iterations.
-SPECULATED = (1, 1, 2, 4, 8)
 
 
 class Scheduler:
@@ -534,10 +525,8 @@ class Scheduler:
         """The slots of the results of a loop whose condition the host reads.
 
         The carries start as copies in slots of their own, which hold the
-        results in the end. Reading the condition costs a wait for the GPU,
-        so a body made of launches alone runs several iterations between two
-        reads: `speculate`. A body with host steps of its own takes one read
-        per iteration: `alternate`.
+        results in the end. The host reads the condition once per iteration:
+        `alternate`.
         """
         count = len(loop.results)
         body = loop_body(loop)
@@ -558,52 +547,21 @@ class Scheduler:
         def flag(carries: dict[int, int]) -> int:
             return (condition_slots | home | carries)[condition.outputs[0]]
 
-        def copies(gate: int | None) -> list[Step]:
-            """The second bank copied into the carries' slots, if `gate` holds."""
-            launches: list[Step] = []
-            for k in changing:
-                slot = self.slots[home[k]]
-                if size := math.prod(slot.shape):
-                    source, name = copy_source(slot.dtype, gate is not None)
-                    slots = (away[k], home[k]) if gate is None else (gate, away[k], home[k])
-                    launches.append(Launch(source, name, slots, size, 0, RELAXED))
-            return launches
+        copies: list[Step] = []  # the second bank into the carries' slots
+        for k in changing:
+            slot = self.slots[home[k]]
+            if size := math.prod(slot.shape):
+                source, name = copy_source(slot.dtype)
+                copies.append(Launch(source, name, (away[k], home[k]), size, 0, RELAXED))
 
         there = fixed | {body.outputs[k]: away[k] for k in changing}
         test_home = steps(condition, condition_slots, {})
         first = steps(body, there, {})
-        if all(isinstance(step, Launch) for step in body.steps):
-            self.speculate([*test_home, *first, *copies(flag({}))], flag({}))
-        else:
-            back = fixed | {body.outputs[k]: home[k] for k in changing}
-            second = steps(body, back, away)
-            test_away = steps(condition, condition_slots, away)
-            self.alternate(test_home, flag({}), first, test_away, flag(away), second, copies(None))
+        back = fixed | {body.outputs[k]: home[k] for k in changing}
+        second = steps(body, back, away)
+        test_away = steps(condition, condition_slots, away)
+        self.alternate(test_home, flag({}), first, test_away, flag(away), second, copies)
         return [home[k] for k in range(count)]
-
-    def speculate(self, iteration: list[Step], flag: int) -> None:
-        """Lay out a loop whose `iteration` is the condition, the body into a
-        second bank, and copies back that only run if the condition held.
-
-        Once the condition is false the carries stop changing, so it stays
-        false and further iterations change nothing: they may run without
-        the host having looked. Groups of `SPECULATED` iterations end in a
-        branch out of the loop; the last group repeats.
-        """
-        if len(self.launches) + sum(SPECULATED) * len(iteration) > 100_000:
-            raise UnsupportedProgram(
-                "metal: stablehlo.while exceeds the 100000-launch replay limit"
-            )
-        *leading, repeated = SPECULATED
-        tail: list[Step] = [*iteration * repeated, Branch(flag, 1)]
-        tail.append(Branch(None, -(len(tail) + 1)))
-        groups = [[*iteration * n, Branch(flag, 0)] for n in leading]
-        remaining = len(tail) + sum(len(group) for group in groups)
-        for group in groups:
-            remaining -= len(group)
-            group[-1] = Branch(flag, remaining)
-            self.launches += group
-        self.launches += tail
 
     def alternate(
         self,
