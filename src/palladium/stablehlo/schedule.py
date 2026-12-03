@@ -357,6 +357,7 @@ class Scheduler:
         reduction = node.reduction
         if reduction in self.reduction_slots:
             return self.reduction_slots[reduction][node.index]
+        requested = reduction  # the memo's key: a chunked fold rebinds `reduction`
         outputs: list[Node] = [
             ReductionResult(reduction, k, value.dtype, node.shape)
             for k, value in enumerate(reduction.body)
@@ -390,8 +391,8 @@ class Scheduler:
         name = f"variadic_reduce_{len(self.launches)}"
         source = variadic_reduction_source(kernel, reduction, outputs, name)
         self.launch(kernel, source, name, outputs, math_mode=SAFE)
-        self.reduction_slots[reduction] = [self.slot_of[result] for result in outputs]
-        return self.reduction_slots[reduction][node.index]
+        self.reduction_slots[requested] = [self.slot_of[result] for result in outputs]
+        return self.reduction_slots[requested][node.index]
 
     def schedule_dispatch(self, node: DispatchResult) -> int:
         """The slot of one result of a Palladium kernel, launched once per batch element."""
