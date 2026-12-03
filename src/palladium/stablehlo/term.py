@@ -10,8 +10,9 @@ keeps its constant part apart, so `(c + 1) + 2` and `(c + 2) + 1` are both
 from __future__ import annotations
 
 import dataclasses
-import math
 from collections.abc import Sequence
+
+from palladium.emit.addressing import element_strides
 
 # How a term's outermost operator binds.
 _OPERAND, _PRODUCT, _SUM = 0, 1, 2
@@ -145,14 +146,10 @@ ZERO = Term.constant(0)
 Coords = tuple[Term, ...]
 
 
-def strides_of(shape: Sequence[int]) -> list[int]:
-    return [math.prod(shape[k + 1 :]) for k in range(len(shape))]
-
-
 def linear(coords: Sequence[Term], shape: Sequence[int]) -> Term:
     """The flat row-major index of `coords` in `shape`."""
     flat = ZERO
-    for c, s, n in zip(coords, strides_of(shape), shape, strict=True):
+    for c, s, n in zip(coords, element_strides(shape), shape, strict=True):
         if n != 1:  # the only coordinate of a unit dimension is zero
             flat += c * s
     return flat
@@ -166,7 +163,7 @@ def delinear(flat: Term, shape: Sequence[int]) -> Coords:
     """
     coords = []
     leading = True
-    for s, n in zip(strides_of(shape), shape, strict=True):
+    for s, n in zip(element_strides(shape), shape, strict=True):
         if n == 1:
             coords.append(ZERO)
             continue

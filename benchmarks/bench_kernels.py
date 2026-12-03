@@ -78,9 +78,8 @@ def _close(state: mew.State, actual, expected, rtol: float) -> None:
     float32 products and attention are 5e-4 to 2e-3 off the float64
     reference, and failing them left nothing to compare with.
     """
-    actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
-    error = np.abs(actual - expected).max() / np.abs(expected).max()
-    state.set_counter("error", float(error))
+    error = plugin_stats.normwise_error(actual, expected)
+    state.set_counter("error", error)
     if not error <= rtol and not _MLX:
         raise AssertionError(f"normwise error {error:.2e} > {rtol:g}")
 

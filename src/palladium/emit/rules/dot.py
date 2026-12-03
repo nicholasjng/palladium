@@ -150,8 +150,6 @@ def _rule_reduce(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     once, as loop carries do.
     """
     combiner = eqn.params["jaxpr"]
-    if combiner.constvars:
-        raise EmitError("reduce with a combiner that captures arrays is unsupported")
     count = len(eqn.outvars)
 
     def update(accs: list[CVal], elements: list[CVal]) -> None:

@@ -15,6 +15,11 @@ class ComputePipeline;
 // compensated-arithmetic error terms; such code needs `Safe`.
 enum class MathMode { Safe, Relaxed, Fast };
 
+// Whether `value` names a MathMode; callers check before casting an integer to one.
+constexpr bool is_math_mode(int value) {
+    return value >= (int)MathMode::Safe && value <= (int)MathMode::Fast;
+}
+
 // MSL source compiled at runtime via newLibrary.
 class Library {
    public:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import cast
 
 import jax.experimental.pallas as pl
@@ -15,7 +15,7 @@ from palladium.emit.core import PID, Cursor, CVal, EmitError, Environment, emit_
 from palladium.trace import BlockInfo, KernelSpec
 
 
-def element_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+def element_strides(shape: Sequence[int]) -> tuple[int, ...]:
     """Row-major strides of `shape`, in elements."""
     return tuple(math.prod(shape[d + 1 :]) for d in range(len(shape)))
 
@@ -60,7 +60,7 @@ def block_offset(env: Environment, cursor: Cursor, spec: KernelSpec, info: Block
     in a kernel body. A map of constants renders a literal offset.
     """
     pids = [CVal(f"(int){PID[k]}", (), "int") for k in range(len(spec.grid))]
-    origin = emit_jaxpr(env, cursor, info.index_map_jaxpr.jaxpr, pids)
+    origin = emit_jaxpr(env, cursor, info.index_map_jaxpr, pids)
     return flat_index(zip((o.expr for o in origin), block_strides(info), strict=True))
 
 

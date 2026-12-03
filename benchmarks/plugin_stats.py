@@ -1,10 +1,18 @@
-"""The metal plugin's counters per benchmarked call; nothing on other backends."""
+"""What the benchmark files share.
+
+The metal plugin's counters per benchmarked call (nothing on other backends),
+the normwise error of a checked result, and a cooperative Pallas kernel
+compiled for direct dispatch with its launch geometry. An MLX environment
+imports this without jax or palladium, so those imports are local.
+"""
 
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import mew
+import numpy as np
 
 
 def on_metal() -> bool:
@@ -47,3 +55,46 @@ def report(state: mew.State, calls: int, wall: float | None = None) -> None:
     state.set_counter("pool_misses", s["pool_misses"] / calls)
     if wall:
         state.set_counter("gpu_fraction", s["gpu_busy_seconds"] / wall)
+
+
+def normwise_error(actual, expected) -> float:
+    """``max|actual - expected| / max|expected|``, computed in float64."""
+    actual, expected = np.asarray(actual, np.float64), np.asarray(expected, np.float64)
+    return float(np.abs(actual - expected).max() / np.abs(expected).max())
+
+
+def cooperative_kernel(
+    kernel, *shapes, **pallas_kwargs
+) -> tuple[Any, tuple[int, int, int], tuple[int, int, int]]:
+    """Compile a cooperative Pallas kernel for direct dispatch with `_runtime.run`.
+
+    Parameters
+    ----------
+    kernel : callable
+        Pallas kernel, with `pallas_kwargs` the keywords of ``pl.pallas_call``;
+        or, without keywords, a call that is staged already, such as
+        ``pl.kernel``'s.
+    *shapes : jax.ShapeDtypeStruct
+        Input shapes and dtypes.
+
+    Returns
+    -------
+    kernel : palladium._runtime.Kernel
+        The compiled entry point.
+    grid, threadgroup : tuple of int
+        Thread counts and group size of the launch, as `metal_call` computes
+        them (`palladium.launch.launch_geometry`).
+    """
+    from jax.experimental import pallas as pl
+
+    import palladium
+    from palladium import _runtime
+    from palladium.launch import adopt_params, launch_geometry
+
+    params = adopt_params(pallas_kwargs.get("compiler_params"))
+    staged = pl.pallas_call(kernel, **pallas_kwargs) if pallas_kwargs else kernel
+    spec = palladium.trace(staged, *shapes)
+    source = palladium.emit_msl(spec, dot_general=params.dot_general, program=params.program)
+    grid, threadgroup = launch_geometry(spec, source, None)
+    assert threadgroup is not None, "cooperative kernels declare their threadgroup width"
+    return _runtime.Kernel(source, spec.name), grid, threadgroup

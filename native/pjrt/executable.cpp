@@ -45,7 +45,6 @@ struct Kernel {
     // always when there is no slot.
     int host = -1;
     int64_t skip = 0;
-    std::shared_ptr<Library> library;
     std::shared_ptr<ComputePipeline> pipeline;
     std::vector<int> slots;  // bound at buffer indices 0..n-1
     std::vector<size_t> offsets;  // byte offset of each binding
@@ -53,13 +52,12 @@ struct Kernel {
 };
 
 struct Program {
-    std::string code, compile_options;
+    std::string code;
     std::vector<Slot> slots;
     std::vector<Kernel> kernels;
     // A static loop replays launches with different slots. Compile each source
-    // once per executable, retaining its library with the pipeline.
-    std::map<std::tuple<std::string, std::string, int>,
-             std::pair<std::shared_ptr<Library>, std::shared_ptr<ComputePipeline>>> pipelines;
+    // once per executable; a pipeline does not need its library afterwards.
+    std::map<std::tuple<std::string, std::string, int>, std::shared_ptr<ComputePipeline>> pipelines;
     std::vector<int> outputs;
     std::vector<std::pair<int, int>> aliases;  // parameter, output
     int num_parameters = 0;
@@ -158,20 +156,21 @@ EXPORT int pp_slot(Program* p, int kind, int type, const int64_t* dims, size_t r
 EXPORT int pp_kernel(Program* p, const char* msl, const char* function, int math_mode,
                      const int* slots, size_t num_slots, const size_t* grid,
                      const size_t* threadgroup, const size_t* offsets) {
+    if (!is_math_mode(math_mode)) {
+        pp_error(p, PJRT_Error_Code_INVALID_ARGUMENT, "metal: unknown math mode");
+        return -1;
+    }
     try {
         auto key = std::make_tuple(std::string(msl), std::string(function), math_mode);
         auto found = p->pipelines.find(key);
         if (found == p->pipelines.end()) {
-            auto library = std::make_shared<Library>(runtime().device(), msl, (MathMode)math_mode);
-            auto pipeline = library->pipeline(function);
-            found = p->pipelines.emplace(std::move(key), std::make_pair(library, pipeline)).first;
+            Library library(runtime().device(), msl, (MathMode)math_mode);
+            found = p->pipelines.emplace(std::move(key), library.pipeline(function)).first;
         }
-        const auto& [library, pipeline] = found->second;
         auto bound_offsets = offsets ? std::vector<size_t>(offsets, offsets + num_slots)
                                      : std::vector<size_t>(num_slots);
         Kernel kernel;
-        kernel.library = library;
-        kernel.pipeline = pipeline;
+        kernel.pipeline = found->second;
         kernel.slots.assign(slots, slots + num_slots);
         kernel.offsets = std::move(bound_offsets);
         kernel.grid = {grid[0], grid[1], grid[2]};
@@ -238,7 +237,6 @@ PJRT_Error* compile(PJRT_Client_Compile_Args* args) {
     }
     auto p = std::make_shared<Program>();
     p->code.assign(program->code, program->code_size);
-    p->compile_options.assign(args->compile_options, args->compile_options_size);
     if (compiler(p->code.data(), p->code.size(), p.get()) != 0) {
         return error(p->error_code ? p->error_code : PJRT_Error_Code_INTERNAL,
                      p->error_message.empty() ? "metal: compilation failed" : p->error_message);

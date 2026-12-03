@@ -15,9 +15,9 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Generator
 
-from palladium.emit.core import CTYPE_BYTES, Cursor
+from palladium.emit.core import CTYPE_BYTES, UNROLL, Cursor
 
-from ._shared import SIMD_WIDTH, SIMDGROUPS, UNROLL
+from ._shared import SIMD_WIDTH, SIMDGROUPS
 
 K_TILE = 16
 _WM, _WN = 2, 2  # SIMD groups along M and N: the SIMDGROUPS of one threadgroup
@@ -71,6 +71,27 @@ def emit_fragment_coordinates(cursor: Cursor, lane: str) -> None:
     cursor.emit(f"const short _fn = (_qid & 2) * 2 + ({lane} % 2) * 2;")
 
 
+def emit_fragment_origin(cursor: Cursor) -> None:
+    """Declare `_fm`, `_fn` and the lane's origin `_sm`, `_sn` in a tile that the SIMD
+    groups share `_WM` by `_WN`: fragment `[i][j]` of the lane starts at row
+    `_sm + 16 * i` and column `_sn + 16 * j`. Requires `_sg` and `_lane`."""
+    emit_fragment_coordinates(cursor, "_lane")
+    cursor.emit(f"const short _sm = 8 * (_sg / {_WN}) + _fm, _sn = 8 * (_sg % {_WN}) + _fn;")
+
+
+def emit_serpentine_products(
+    cursor: Cursor, target: str, frags_m: int, frags_n: int, column: str
+) -> None:
+    """Emit `target[i][j] += _a[i] * _b[j]` for every fragment of the lane.
+
+    Serpentine order keeps one operand fragment live between products;
+    `column` names the local that holds the column of each step.
+    """
+    with cursor.unrolled(i=frags_m, j=frags_n):
+        cursor.emit(f"const short {column} = (i % 2) ? ({frags_n} - 1 - j) : j;")
+        cursor.emit(f"simdgroup_mma({target}[i][{column}], _a[i], _b[{column}]);")
+
+
 def emit_main_loop(
     cursor: Cursor, *, a: str, b: str, k: int, n: int, tm: int, tn: int, ctype: str = "float"
 ) -> None:
@@ -117,25 +138,21 @@ def emit_main_loop(
     cursor.emit(f"device const {ctype}* _b_src = {b} + _b_i * {n} + _b_j;")
     cursor.emit(f"threadgroup {ctype}* _a_dst = {a_tile.expr} + _a_i * {lda} + _a_j;")
     cursor.emit(f"threadgroup {ctype}* _b_dst = {b_tile.expr} + _b_i * {ldb} + _b_j;")
-    emit_fragment_coordinates(cursor, "_lane")
-    cursor.emit(f"const short _sm = 8 * (_sg / {_WN}) + _fm, _sn = 8 * (_sg % {_WN}) + _fn;")
+    emit_fragment_origin(cursor)
     cursor.emit(f"simdgroup_frag _acc[{frags_m}][{frags_n}];")
-    with (
-        cursor.block(f"{u} for (short i = 0; i < {frags_m}; ++i)"),
-        cursor.block(f"{u} for (short j = 0; j < {frags_n}; ++j)"),
-    ):
+    with cursor.unrolled(i=frags_m, j=frags_n):
         cursor.emit("_acc[i][j] = simdgroup_frag(0);")
 
     with cursor.block(f"for (uint _k0 = 0; _k0 < {k}; _k0 += {K_TILE})"):
         cursor.barrier()
         with (
             cursor.block(f"{u} for (short i = 0; i < {tm}; i += {a_rows})"),
-            cursor.block(f"{u} for (short j = 0; j < {a_reads}; ++j)"),
+            cursor.unrolled(j=a_reads),
         ):
             cursor.emit(f"_a_dst[i * {lda} + j] = _a_src[i * {k} + j];")
         with (
             cursor.block(f"{u} for (short i = 0; i < {K_TILE}; i += {b_rows})"),
-            cursor.block(f"{u} for (short j = 0; j < {b_reads}; ++j)"),
+            cursor.unrolled(j=b_reads),
         ):
             cursor.emit(f"_b_dst[i * {ldb} + j] = _b_src[i * {n} + j];")
         cursor.barrier()
@@ -146,23 +163,18 @@ def emit_main_loop(
         with cursor.block(f"{u} for (short kk = 0; kk < {K_TILE}; kk += 8)"):
             cursor.emit(f"simdgroup_frag _a[{frags_m}], _b[{frags_n}];")
             cursor.emit("simdgroup_barrier(mem_flags::mem_none);")
-            with cursor.block(f"{u} for (short i = 0; i < {frags_m}; ++i)"):
+            with cursor.unrolled(i=frags_m):
                 row = f"i * {8 * _WM * lda} + kk"
                 cursor.emit(f"_a[i] = simdgroup_frag(float(_as[{row}]), float(_as[{row} + 1]));")
             cursor.emit("simdgroup_barrier(mem_flags::mem_none);")
-            with cursor.block(f"{u} for (short j = 0; j < {frags_n}; ++j)"):
+            with cursor.unrolled(j=frags_n):
                 column = f"kk * {ldb} + j * {8 * _WN}"
                 cursor.emit(
                     f"_b[j] = simdgroup_frag(float(_bs[{column}]), float(_bs[{column} + 1]));"
                 )
             cursor.emit("simdgroup_barrier(mem_flags::mem_none);")
             cursor.emit("// Serpentine order keeps one operand fragment live between products.")
-            with (
-                cursor.block(f"{u} for (short i = 0; i < {frags_m}; ++i)"),
-                cursor.block(f"{u} for (short j = 0; j < {frags_n}; ++j)"),
-            ):
-                cursor.emit(f"const short c = (i % 2) ? ({frags_n} - 1 - j) : j;")
-                cursor.emit("simdgroup_mma(_acc[i][c], _a[i], _b[c]);")
+            emit_serpentine_products(cursor, "_acc", frags_m, frags_n, "c")
 
 
 @contextlib.contextmanager
@@ -182,12 +194,7 @@ def accumulator_elements(cursor: Cursor, tm: int, tn: int) -> Generator[tuple[st
         The float32 element and its row and column in the output tile, valid
         inside the `with` body.
     """
-    u = UNROLL
-    with (
-        cursor.block(f"{u} for (short i = 0; i < {tm // (8 * _WM)}; ++i)"),
-        cursor.block(f"{u} for (short j = 0; j < {tn // (8 * _WN)}; ++j)"),
-        cursor.block(f"{u} for (short e = 0; e < 2; ++e)"),
-    ):
+    with cursor.unrolled(i=tm // (8 * _WM), j=tn // (8 * _WN), e=2):
         cursor.emit(f"const uint row = _sm + i * {8 * _WM};")
         cursor.emit(f"const uint column = _sn + j * {8 * _WN} + e;")
         yield "_acc[i][j][e]", "row", "column"

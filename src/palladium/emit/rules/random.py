@@ -4,43 +4,18 @@ from __future__ import annotations
 
 from jax.extend.core import JaxprEqn
 
-from palladium.emit.core import Cursor, Environment, declare, rule
+from palladium.emit.core import Cursor, CVal, Environment, declare, rule
+from palladium.emit.numeric import THREEFRY
 from palladium.errors import EmitError
 
-# Threefry-2x32-20, the algorithm `jax._src.random.threefry2x32` runs by default.
-_THREEFRY_ROT0 = (13, 15, 26, 6)
-_THREEFRY_ROT1 = (17, 29, 16, 24)
 
-
-def _emit_threefry2x32(cursor: Cursor, k1: str, k2: str, x1: str, x2: str) -> tuple[str, str]:
-    """Emit uint x0, x1 = threefry2x32(k1, k2, x1, x2); return their names."""
-    ks2 = cursor.fresh("_ks2")
-    cursor.emit(f"uint {ks2} = {k1} ^ {k2} ^ 0x1BD11BDAu;")
-    ks = (k1, k2, ks2)
-
-    x0 = cursor.fresh("_tx0")
-    x1n = cursor.fresh("_tx1")
-    cursor.emit(f"uint {x0} = {x1} + {ks[0]};")
-    cursor.emit(f"uint {x1n} = {x2} + {ks[1]};")
-
-    # 5 groups of 4 rounds, alternating rotation sets; a, b index into ks
-    # for the post-group key-schedule addition, n is that round's counter.
-    schedule = (
-        (_THREEFRY_ROT0, 1, 2, 1),
-        (_THREEFRY_ROT1, 2, 0, 2),
-        (_THREEFRY_ROT0, 0, 1, 3),
-        (_THREEFRY_ROT1, 1, 2, 4),
-        (_THREEFRY_ROT0, 2, 0, 5),
-    )
-    for rots, a, b, n in schedule:
-        for rot in rots:
-            cursor.emit(f"{x0} = {x0} + {x1n};")
-            cursor.emit(f"{x1n} = ({x1n} << {rot}u) | ({x1n} >> {32 - rot}u);")
-            cursor.emit(f"{x1n} = {x0} ^ {x1n};")
-        cursor.emit(f"{x0} = {x0} + {ks[a]};")
-        cursor.emit(f"{x1n} = {x1n} + {ks[b]} + {n}u;")
-
-    return x0, x1n
+def _emit_threefry2x32(cursor: Cursor, key: CVal, counter: str) -> str:
+    """Emit uint2 bits = threefry2x32(key, (0, counter)); return the name of `bits`."""
+    function = cursor.require(*THREEFRY)
+    bits = cursor.fresh("_bits")
+    words = f"uint2({key.at('0')}, {key.at('1')})"
+    cursor.emit(f"uint2 {bits} = {function}({words}, uint2(0u, {counter}));")
+    return bits
 
 
 @rule("random_bits")
@@ -55,11 +30,10 @@ def _rule_random_bits(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 
     key = env.val(eqn.invars[0])
     dst = declare(env, cursor, eqn.outvars[0])
-    k1, k2 = key.at("0"), key.at("1")
 
     with cursor.loop(dst.size) as idx:
-        b0, b1 = _emit_threefry2x32(cursor, k1, k2, "0u", idx)
-        cursor.emit(f"{dst.at(idx)} = {b0} ^ {b1};")
+        bits = _emit_threefry2x32(cursor, key, idx)
+        cursor.emit(f"{dst.at(idx)} = {bits}.x ^ {bits}.y;")
 
 
 @rule("random_fold_in")
@@ -70,10 +44,9 @@ def _rule_random_fold_in(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> Non
     """
     key = env.val(eqn.invars[0])
     data = env.val(eqn.invars[1])
-    k1, k2 = key.at("0"), key.at("1")
-    b0, b1 = _emit_threefry2x32(cursor, k1, k2, "0u", data.expr)
+    bits = _emit_threefry2x32(cursor, key, data.expr)
 
     # The result is typed as a key, whose data is two words.
     key = env.bind(eqn.outvars[0], cursor.allocate("uint", (2,)))
-    cursor.emit(f"{key.at('0')} = {b0};")
-    cursor.emit(f"{key.at('1')} = {b1};")
+    cursor.emit(f"{key.at('0')} = {bits}.x;")
+    cursor.emit(f"{key.at('1')} = {bits}.y;")

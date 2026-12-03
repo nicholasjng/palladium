@@ -94,10 +94,9 @@ def bench_op(state: mew.State, case: str) -> None:
     run = jax.jit(fn)
     cpu = jax.devices("cpu")[0]
     with jax.default_device(cpu):
-        expected = np.asarray(run(*jax.device_put(host, cpu)), np.float64)
+        expected = np.asarray(run(*jax.device_put(host, cpu)))
     args = jax.device_put(host, jax.devices()[0])
-    actual = np.asarray(run(*args), np.float64)
-    error = np.abs(actual - expected).max() / np.abs(expected).max()
+    error = plugin_stats.normwise_error(run(*args), expected)
     if not error <= 1e-4:
         raise AssertionError(f"{case}: normwise error {error:.2e} against the CPU backend")
     for _ in range(3):

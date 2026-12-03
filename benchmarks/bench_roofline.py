@@ -33,11 +33,11 @@ import jax
 import jax.numpy as jnp
 import mew
 import numpy as np
+import plugin_stats
 from flash_attention import attention_kernel, attention_specs, reference_attention
 from jax.experimental import pallas as pl
 
 from palladium import _runtime
-from palladium.emit.tensorops import declared_threadgroup_width
 
 DTYPES = ("float32", "float16", "bfloat16")
 SIZES = (2048, 4096)
@@ -170,7 +170,7 @@ def bench_pallas_matmul(
     x = rng.standard_normal((size, size)).astype(dtype)
     y = rng.standard_normal((size, size)).astype(dtype)
     shape = jax.ShapeDtypeStruct((size, size), dtype)
-    source = palladium.debug_msl(
+    kernel, grid, threadgroup = plugin_stats.cooperative_kernel(
         _matmul_kernel,
         shape,
         shape,
@@ -183,20 +183,13 @@ def bench_pallas_matmul(
         out_shape=shape,
         compiler_params=palladium.CompilerParams(dot_general=policy),
     )
-    kernel = _runtime.Kernel(source, "palladium_kernel")
     output = np.empty((size, size), dtype)
     buffers = [x, y, output]
-    threadgroup = declared_threadgroup_width(source)
-    assert threadgroup is not None, "cooperative kernels declare their threadgroup width"
-    grid = ((size // tile_m) * threadgroup, size // tile_n, 1)
     _runtime.run(kernel, buffers, grid, threadgroup)
     corner = x[:64].astype(np.float32) @ y[:, :64].astype(np.float32)
     tolerance = {"float32": 1e-5, "float16": 1e-3, "bfloat16": 8e-3}[dtype]  # about one ulp
-    np.testing.assert_allclose(
-        output[:64, :64].astype(np.float32) / np.abs(corner).max(),
-        corner / np.abs(corner).max(),
-        atol=tolerance,
-    )
+    error = plugin_stats.normwise_error(output[:64, :64].astype(np.float32), corner)
+    assert error <= tolerance, f"normwise error {error:.2e} > {tolerance:g}"
     _run_timed(
         state,
         lambda: _runtime.run(kernel, buffers, grid, threadgroup),
@@ -208,7 +201,6 @@ def bench_pallas_matmul(
 
 @mew.parametrize(PLMTL_CASES, ids=PLMTL_IDS, tags="roofline", use_manual_time=True, unit="ms")
 def bench_plmtl_matmul(state: mew.State, size: int, tile_m: int, tile_n: int, tile_k: int) -> None:
-    import palladium
     from palladium import plmtl
 
     def body(a_ref, b_ref, o_ref, a_tile, b_tile):
@@ -235,18 +227,12 @@ def bench_plmtl_matmul(state: mew.State, size: int, tile_m: int, tile_n: int, ti
             plmtl.THREADGROUP((tile_k, tile_n), jnp.float32),
         ],
     )
-    source = palladium.emit_msl(palladium.trace(call, shape, shape))
-    kernel = _runtime.Kernel(source, "palladium_kernel")
+    kernel, grid, threadgroup = plugin_stats.cooperative_kernel(call, shape, shape)
     output = np.empty((size, size), np.float32)
     buffers = [x, y, output]
-    threadgroup = declared_threadgroup_width(source)
-    assert threadgroup is not None, "cooperative kernels declare their threadgroup width"
-    grid = ((size // tile_m) * threadgroup, size // tile_n, 1)
     _runtime.run(kernel, buffers, grid, threadgroup)
-    corner = x[:64] @ y[:, :64]
-    np.testing.assert_allclose(
-        output[:64, :64] / np.abs(corner).max(), corner / np.abs(corner).max(), atol=1e-5
-    )
+    error = plugin_stats.normwise_error(output[:64, :64], x[:64] @ y[:, :64])
+    assert error <= 1e-5, f"normwise error {error:.2e} > 1e-5"
     _run_timed(
         state,
         lambda: _runtime.run(kernel, buffers, grid, threadgroup),
@@ -316,7 +302,7 @@ def bench_pallas_attention(
     q, k, v = (rng.standard_normal(ATTENTION_SHAPE, dtype=np.float32) for _ in range(3))
     grid, in_specs, out_specs = attention_specs(batch, tokens, heads, tile_q, dim)
     shape = jax.ShapeDtypeStruct(ATTENTION_SHAPE, jnp.float32)
-    source = palladium.debug_msl(
+    kernel, launch, threadgroup = plugin_stats.cooperative_kernel(
         attention_kernel(tile_q=tile_q, tile_k=tile_k, head_dim=dim, causal=causal),
         shape,
         shape,
@@ -327,12 +313,8 @@ def bench_pallas_attention(
         out_shape=shape,
         compiler_params=palladium.CompilerParams(dot_general=policy),
     )
-    kernel = _runtime.Kernel(source, "palladium_kernel")
     output = np.empty(ATTENTION_SHAPE, np.float32)
     buffers = [q, k, v, output]
-    threadgroup = declared_threadgroup_width(source)
-    assert threadgroup is not None, "cooperative kernels declare their threadgroup width"
-    launch = (batch * threadgroup, heads, tokens // tile_q)
     _runtime.run(kernel, buffers, launch, threadgroup)
     head = (slice(None), slice(None), slice(0, 1))
     np.testing.assert_allclose(

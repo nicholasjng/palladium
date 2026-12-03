@@ -21,12 +21,13 @@ from palladium.trace import KernelSpec
 
 from . import simdgroup
 from ._shared import (
+    SIMDGROUPS,
+    _check_matrix_dot,
     _index_map_is,
     _kernel_source,
     _producers,
     _shape,
     _tensor,
-    _TensorOpsMatmul,
 )
 
 _K_TILE = 128
@@ -276,6 +277,7 @@ def _recognize(spec: KernelSpec) -> _Product:
         raise EmitError("tensorops matmul store value must be the dot result or its epilogue")
     if len(matched | epilogue_eqns) != len(spec.jaxpr.eqns):
         raise EmitError("tensorops matmul jaxpr has operations outside the dot epilogue path")
+    _check_matrix_dot(dot)
 
     return _Product(
         spec=spec,
@@ -320,12 +322,12 @@ def _lower_matmul2d(product: _Product, kernel_name: str | None) -> tuple[str, in
         else None
     )
     k_tile = min(_K_TILE, -(-k // 16) * 16)
-    operation = dataclasses.replace(
-        _TensorOpsMatmul.from_eqn(product.dot, _producers(spec.jaxpr), name="op", accumulate=True),
-        descriptor="desc",
-        k=k_tile,
+    transposes = f"{str(transpose_lhs).lower()}, {str(transpose_rhs).lower()}"
+    cursor.emit(
+        f"constexpr tensor_ops::matmul2d_descriptor desc({tm}, {tn}, {k_tile}, {transposes}, "
+        "false, tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);"
     )
-    operation.emit_declaration(cursor)
+    cursor.emit(f"tensor_ops::matmul2d<desc, execution_simdgroups<{SIMDGROUPS}>> op;")
 
     m_pid, n_pid = ("x", "y") if product.rank == 2 else ("y", "z")
     valid_m = str(tm) if m % tm == 0 else f"min({tm}, {m} - (int)_pid.{m_pid} * {tm})"
@@ -371,13 +373,18 @@ def _lower_matmul2d(product: _Product, kernel_name: str | None) -> tuple[str, in
         edge = cursor.allocate(product.ctype, (tm, tn), name="edge_result", space="threadgroup")
         _tensor(cursor, "c_edge", f"threadgroup {product.ctype}", edge.expr, (tn, tm), (1, tn))
 
-    accumulator = operation.emit_cooperative_destination(cursor, lhs_tensor, rhs_tensor)
+    # The MPP-owned destination of the product, which the epilogue fuses into.
+    accumulator = "cTc"
+    cursor.emit(
+        f"auto {accumulator} = op.get_destination_cooperative_tensor<"
+        f"decltype({lhs_tensor}), decltype({rhs_tensor}), float>();"
+    )
     with cursor.loop(f"{accumulator}.get_capacity()", "init") as index:
         cursor.emit(f"{accumulator}[{index}] = 0.0f;")
     with cursor.block(f"for (int k_start = 0; k_start < {k}; k_start += {k_tile})"):
         depth = f"min({k_tile}, {k} - k_start)"
         lhs_chunk, rhs_chunk = lhs_view("a_k", "k_start", depth), rhs_view("b_k", "k_start", depth)
-        cursor.emit(f"{operation.name}.run({lhs_chunk}, {rhs_chunk}, {accumulator});")
+        cursor.emit(f"op.run({lhs_chunk}, {rhs_chunk}, {accumulator});")
 
     if cooperative_epilogue:
         with cursor.loop(f"{accumulator}.get_capacity()", "element") as index:

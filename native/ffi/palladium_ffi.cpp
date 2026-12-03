@@ -2,10 +2,11 @@
 // "palladium_dispatch" on the "cpu" platform. MSL source, entry point, and
 // grid travel as FFI Attrs baked into the HLO; buffers arrive as
 // RemainingArgs/RemainingRets, so one handler covers any input/output
-// count. Uses only the runtime's C API (native/runtime/c_api.h). XLA:CPU
-// runs FFI handlers on its own thread pool, so KernelCache is mutex-guarded.
+// count. Reaches Metal only through the runtime's C API
+// (native/runtime/c_api.h); env_bytes from runtime.h reads its one setting.
+// XLA:CPU runs FFI handlers on its own thread pool, so KernelCache is
+// mutex-guarded.
 
-#include <cstdlib>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include "c_api.h"
+#include "runtime.h"
 #include "xla/ffi/api/ffi.h"
 
 namespace {
@@ -23,17 +25,6 @@ namespace {
 // mode); mr_compile_library does not cache.
 // PALLADIUM_KERNEL_CACHE_SIZE overrides the cap, and 0 disables eviction.
 constexpr size_t kDefaultKernelCacheSize = 256;
-
-size_t kernel_cache_capacity() {
-  const char *env = std::getenv("PALLADIUM_KERNEL_CACHE_SIZE");
-  if (!env || !*env)
-    return kDefaultKernelCacheSize;
-  char *end = nullptr;
-  unsigned long v = std::strtoul(env, &end, 10);
-  if (end == env || *end)
-    return kDefaultKernelCacheSize;
-  return (size_t)v;
-}
 
 // Owning handles: every return path releases what it wrapped or created.
 struct Release {
@@ -132,7 +123,8 @@ private:
   }
 
   std::mutex mutex_;
-  const size_t capacity_ = kernel_cache_capacity();
+  const size_t capacity_ =
+      env_bytes("PALLADIUM_KERNEL_CACHE_SIZE", kDefaultKernelCacheSize);
   std::list<Node> order_;
   std::unordered_map<std::string, Iter> entries_;
 };

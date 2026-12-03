@@ -36,15 +36,10 @@ from collections.abc import Callable, Generator
 from jax.extend.core import JaxprEqn, Literal, Var
 
 from palladium.emit.addressing import block_offset
-from palladium.emit.core import Cursor, CVal, Environment, msl_type, shaped
+from palladium.emit.core import UNROLL, Cursor, CVal, Environment, msl_type, shaped
 from palladium.emit.numeric import extremum, extremum_identity
 from palladium.emit.rules.elementwise import lowers_elementwise, scalar_expression
-from palladium.emit.tensorops._shared import (
-    SIMD_WIDTH,
-    UNROLL,
-    _index_map_is,
-    _kernel_source,
-)
+from palladium.emit.tensorops._shared import SIMD_WIDTH, _index_map_is, _kernel_source
 from palladium.errors import EmitError
 from palladium.trace import BlockInfo, KernelSpec
 
@@ -272,7 +267,7 @@ class _RowBody:
         return per_tile or any(isinstance(a, Var) and a in self.deferred_vars for a in eqn.invars)
 
     def finish(self) -> None:
-        """Emit the epilogue: combine row reductions, then the deferred work."""
+        """Emit the epilogue: the work deferred until every row was reduced."""
         self.in_loop = False
         if not self.deferred:
             return
@@ -310,9 +305,8 @@ class _RowBody:
         return value
 
     def _inline(self, eqn, scope):
-        nested = eqn.params[_NESTED[eqn.primitive.name]]
-        jaxpr = getattr(nested, "jaxpr", nested)
-        if getattr(nested, "consts", ()) or jaxpr.constvars:
+        jaxpr = eqn.params[_NESTED[eqn.primitive.name]]
+        if jaxpr.consts:
             raise EmitError("row programs cannot inline a nested jaxpr with constants")
         inner = dict(zip(jaxpr.invars, (self._value(a, scope) for a in eqn.invars), strict=True))
         self.walk(jaxpr.eqns, inner)
@@ -521,7 +515,7 @@ class _RowBody:
 
         result, carry = cursor.fresh("_scan"), cursor.fresh("_carry")
         cursor.emit(f"{ctype} {result}[{layout.slots}];")
-        with cursor.block(f"{UNROLL} for (short _k = 0; _k < {layout.slots}; ++_k)"):
+        with cursor.unrolled(_k=layout.slots):
             cursor.emit(f"const uint _c = _tid + _k * {layout.per_row};")
             element = self._lane_expr(operand, "_c", "_k", {})
             value = cursor.fresh("_v")
@@ -535,10 +529,7 @@ class _RowBody:
         # exclusive prefixes, and records the chunk's total after them.
         groups = layout.per_row // SIMD_WIDTH
         cursor.barrier()
-        with (
-            cursor.block("if (_sg == 0)"),
-            cursor.block(f"{UNROLL} for (short _k = 0; _k < {layout.slots}; ++_k)"),
-        ):
+        with cursor.block("if (_sg == 0)"), cursor.unrolled(_k=layout.slots):
             partial = _from_bits(f"_partials[_k * {SIMD_WIDTH} + _lane]", ctype)
             cursor.emit(f"{ctype} _p = _lane < {groups} ? {partial} : {identity};")
             scan_lanes("_p")
@@ -577,7 +568,7 @@ class _RowBody:
 
     def _reshape(self, eqn, scope) -> _Value:
         operand = self._value(eqn.invars[0], scope)
-        out_shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+        out_shape = shaped(eqn.outvars[0].aval).shape
         if eqn.primitive.name == "broadcast_in_dim":
             axes: list[str | None] = [None] * len(out_shape)
             for source, target in zip(
@@ -597,7 +588,7 @@ class _RowBody:
                 else:
                     raise EmitError("row programs cannot tell which axis this broadcast adds")
         else:  # reshape, squeeze, expand_dims keep the non-unit axes in order
-            in_shape = tuple(int(d) for d in shaped(eqn.invars[0].aval).shape)
+            in_shape = shaped(eqn.invars[0].aval).shape
             if [d for d in in_shape if d != 1] != [d for d in out_shape if d != 1]:
                 raise EmitError("row programs reshape only by adding or removing unit dimensions")
             labelled = iter(a for a in operand.axes if a is not None)
@@ -614,8 +605,8 @@ class _RowBody:
         name = eqn.primitive.name
         operands = [self._value(atom, scope) for atom in eqn.invars]
         axes = operands[0].axes
-        out_shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
-        in_shape = tuple(int(d) for d in shaped(eqn.invars[0].aval).shape)
+        out_shape = shaped(eqn.outvars[0].aval).shape
+        in_shape = shaped(eqn.invars[0].aval).shape
         if COLUMN not in axes:  # only an identity is left for values without columns
             if name == "concatenate" or in_shape != out_shape:
                 raise EmitError("row programs slice, pad and concatenate along the columns only")
@@ -663,7 +654,7 @@ class _RowBody:
     def _elementwise(self, eqn, scope) -> _Value:
         operands = tuple(self._value(atom, scope) for atom in eqn.invars)
         ctype = msl_type(shaped(eqn.outvars[0].aval).dtype)
-        shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+        shape = shaped(eqn.outvars[0].aval).shape
         # Operands broadcast their unit dimensions, so each dimension takes
         # its axis from whichever operand has one there.
         ranked = [op.axes for op in operands if len(op.axes) == len(shape)]
@@ -694,7 +685,7 @@ class _RowBody:
         `extent`; yields the column and the thread's slot for it."""
         layout = self.layout
         slots = -(-extent // layout.per_row)
-        with self.cursor.block(f"{UNROLL} for (short _k = 0; _k < {slots}; ++_k)"):
+        with self.cursor.unrolled(_k=slots):
             self.cursor.emit(f"const uint _c = _tid + _k * {layout.per_row};")
             if extent % layout.per_row:
                 with self.cursor.block(f"if (_c < {extent})"):

@@ -4,7 +4,6 @@ broadcast_in_dim."""
 from __future__ import annotations
 
 import dataclasses
-import math
 import re
 
 from jax.extend.core import JaxprEqn
@@ -55,7 +54,7 @@ def _rule_squeeze(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     ):
         raise EmitError("squeeze requires distinct axes of size one")
     out_shape = tuple(size for axis, size in enumerate(src.shape) if axis not in dimensions)
-    expected_shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+    expected_shape = shaped(eqn.outvars[0].aval).shape
     if out_shape != expected_shape:
         raise EmitError(f"squeeze shape mismatch: got {out_shape}, expected {expected_shape}")
     if out_shape:
@@ -136,8 +135,8 @@ def _rule_broadcast_in_dim(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> N
     """
     src = env.val(eqn.invars[0])
     aval = shaped(eqn.outvars[0].aval)
-    out_shape = tuple(int(d) for d in aval.shape)
-    if src.shape and src.size == math.prod(out_shape):
+    out_shape = aval.shape
+    if src.shape and src.size == aval.size:
         env.bind(eqn.outvars[0], dataclasses.replace(src, shape=out_shape))
         return
     if (

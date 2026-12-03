@@ -6,7 +6,6 @@ KernelSpec. `grid_mapping`/`block_mapping` fields are version-sensitive.
 from __future__ import annotations
 
 import dataclasses
-import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -16,7 +15,6 @@ import numpy as np
 from jax._src.jaxpr_util import all_eqns
 from jax._src.pallas import core as pallas_core  # get_grid_mapping has no public name
 from jax.extend.core import (
-    ClosedJaxpr,
     Jaxpr,
     JaxprEqn,
     Literal,
@@ -68,7 +66,7 @@ class BlockInfo:
         Shape of the whole array.
     dtype : numpy.dtype
         Element type.
-    index_map_jaxpr : ClosedJaxpr
+    index_map_jaxpr : Jaxpr
         Map from grid indices to block indices, in blocks, not elements.
     full_block_shape : tuple of int or None
         Block size per array axis; None marks a squeezed axis of one element.
@@ -81,7 +79,7 @@ class BlockInfo:
     block_shape: tuple[int, ...]
     array_shape: tuple[int, ...]
     dtype: np.dtype
-    index_map_jaxpr: ClosedJaxpr
+    index_map_jaxpr: Jaxpr
     # Unsqueezed layout, preserving the original axis positions.
     full_block_shape: tuple[int | None, ...]
 
@@ -167,7 +165,7 @@ def _block_infos(block_mappings: list[Any]) -> tuple[BlockInfo, ...]:
 
 def _whole_array(aval: Any, grid_rank: int) -> BlockInfo:
     """An operand every program sees whole: one block the size of the array."""
-    shape = tuple(int(d) for d in aval.shape)
+    shape = aval.shape
     origin = jax.make_jaxpr(lambda *grid: (0,) * len(shape))(*(0,) * grid_rank)
     return BlockInfo(shape, shape, np.dtype(aval.dtype), origin, shape)
 
@@ -227,13 +225,12 @@ def _depends_on(jaxpr: Jaxpr, seeds: set[Var], targets: Sequence[Var | Literal])
     return any(isinstance(v, Var) and v in tainted for v in targets)
 
 
-def _map_uses_axis(index_map: ClosedJaxpr, axis: int) -> bool:
+def _map_uses_axis(index_map: Jaxpr, axis: int) -> bool:
     """Check coarse dependency of map outputs on a grid axis; an absent axis is unused."""
-    inner = index_map.jaxpr
-    if axis >= len(inner.invars):
+    if axis >= len(index_map.invars):
         return False
-    seed = inner.invars[axis]
-    return seed in inner.outvars or _depends_on(inner, {seed}, list(inner.outvars))
+    seed = index_map.invars[axis]
+    return seed in index_map.outvars or _depends_on(index_map, {seed}, list(index_map.outvars))
 
 
 def _inner_ref(eqn: JaxprEqn, ref: Var) -> list[tuple[Jaxpr, Var | None]]:
@@ -241,20 +238,18 @@ def _inner_ref(eqn: JaxprEqn, ref: Var) -> list[tuple[Jaxpr, Var | None]]:
     (None if the body does not take it)."""
     name, params = eqn.primitive.name, eqn.params
     if name == "cond":
-        bodies = [(branch.jaxpr, eqn.invars[1:]) for branch in params["branches"]]
+        bodies = [(branch, eqn.invars[1:]) for branch in params["branches"]]
     elif name == "while":
         split = params["cond_nconsts"]
         carries = eqn.invars[split + params["body_nconsts"] :]
         bodies = [
-            (params["cond_jaxpr"].jaxpr, [*eqn.invars[:split], *carries]),
-            (params["body_jaxpr"].jaxpr, eqn.invars[split:]),
+            (params["cond_jaxpr"], [*eqn.invars[:split], *carries]),
+            (params["body_jaxpr"], eqn.invars[split:]),
         ]
     elif name == "scan":
-        bodies = [(params["jaxpr"].jaxpr, eqn.invars)]
+        bodies = [(params["jaxpr"], eqn.invars)]
     else:
-        bodies = [
-            (getattr(child, "jaxpr", child), eqn.invars) for child in jaxprs_in_params(params)
-        ]
+        bodies = [(child, eqn.invars) for child in jaxprs_in_params(params)]
     found = []
     for body, operands in bodies:
         inner = [v for v, outer in zip(body.invars, operands, strict=False) if outer is ref]
@@ -402,7 +397,7 @@ def trace(pallas_fn: Callable, *example_args) -> KernelSpec:
     releases.
     """
     closed = jax.make_jaxpr(pallas_fn)(*example_args)
-    eqns = _pallas_call_eqns(closed.jaxpr)
+    eqns = _pallas_call_eqns(closed)
     if not eqns:
         raise TraceError(
             "no pallas_call equation found; pass the callable returned by "
@@ -530,7 +525,7 @@ def spec_from_params(pallas_params: Mapping[str, Any]) -> KernelSpec:
     _validate_parallel_writes(kernel_jaxpr, outputs, grid, n_in, sequential)
 
     name = params.get("name") or "palladium_kernel"
-    if not re.fullmatch(r"[A-Za-z_]\w*", name, re.ASCII):
+    if not (name.isascii() and name.isidentifier()):
         raise TraceError(
             f"kernel name {name!r} is not a valid identifier: it names the Metal function, "
             "so use letters, digits and underscores, not starting with a digit"
@@ -544,7 +539,7 @@ def spec_from_params(pallas_params: Mapping[str, Any]) -> KernelSpec:
         outputs=outputs,
         scratch=tuple(
             ScratchInfo(
-                shape=tuple(int(d) for d in aval.shape),
+                shape=aval.shape,
                 dtype=np.dtype(aval.dtype),
                 space="threadgroup"
                 if str(getattr(aval, "memory_space", None)) == "threadgroup"
@@ -566,5 +561,5 @@ def _pallas_call_eqns(jaxpr: Jaxpr) -> list[JaxprEqn]:
         if eqn.primitive.name in ("pallas_call", "mpmd_map"):
             found.append(eqn)
         elif eqn.primitive.name == "jit":
-            found.extend(_pallas_call_eqns(eqn.params["jaxpr"].jaxpr))
+            found.extend(_pallas_call_eqns(eqn.params["jaxpr"]))
     return found

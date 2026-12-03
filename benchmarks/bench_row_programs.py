@@ -17,10 +17,10 @@ import jax
 import jax.numpy as jnp
 import mew
 import numpy as np
+import plugin_stats
 from jax.experimental import pallas as pl
 
 from palladium import _runtime
-from palladium.emit.tensorops import declared_threadgroup_width
 
 SHAPES = ((8192, 4096), (32768, 1024), (131072, 256))
 TILE = 8
@@ -70,7 +70,7 @@ def bench_row_program(state: mew.State, kernel: str, rows: int, columns: int) ->
     args = (x, w, b) if kernel == "layer_norm" else (x,)
     tile_spec = pl.BlockSpec((TILE, columns), lambda i: (i, 0))
     vector_spec = pl.BlockSpec((columns,), lambda i: (0,))
-    source = palladium.debug_msl(
+    compiled, grid, threads = plugin_stats.cooperative_kernel(
         {"softmax": _softmax, "layer_norm": _layer_norm, "cumsum": _cumsum}[kernel],
         *(jax.ShapeDtypeStruct(a.shape, a.dtype) for a in args),
         grid=(rows // TILE,),
@@ -79,12 +79,8 @@ def bench_row_program(state: mew.State, kernel: str, rows: int, columns: int) ->
         out_shape=jax.ShapeDtypeStruct((rows, columns), jnp.float32),
         compiler_params=palladium.CompilerParams(program="threadgroup"),
     )
-    compiled = _runtime.Kernel(source, "palladium_kernel")
     output = np.empty((rows, columns), np.float32)
     buffers = [*args, output]
-    threads = declared_threadgroup_width(source)
-    assert threads is not None, "cooperative kernels declare their threadgroup width"
-    grid = ((rows // TILE) * threads, 1, 1)
 
     def run() -> float:
         return _runtime.run(compiled, buffers, grid, threads)

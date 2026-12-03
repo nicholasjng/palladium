@@ -35,19 +35,24 @@ from collections.abc import Generator, Iterable
 from contextlib import nullcontext
 
 import jax.experimental.pallas as pl
-from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
+from jax.extend.core import Jaxpr, JaxprEqn, Literal, Var
 
 from palladium.emit.addressing import element_strides
-from palladium.emit.core import Cursor, CVal, literal, msl_type, shaped
+from palladium.emit.core import UNROLL, Cursor, CVal, literal, msl_type, shaped
 from palladium.emit.rules.control import scan_operands
 from palladium.emit.rules.elementwise import lowers_elementwise, scalar_expression
-from palladium.emit.tensorops._shared import SIMD_WIDTH, UNROLL, _kernel_source
-from palladium.emit.tensorops.simdgroup import _MMA, emit_fragment_coordinates
+from palladium.emit.tensorops._shared import SIMD_WIDTH, _kernel_source
+from palladium.emit.tensorops.simdgroup import (
+    _MMA,
+    _WM,
+    _WN,
+    emit_fragment_origin,
+    emit_serpentine_products,
+)
 from palladium.emit.threadgroup import _NESTED, _threadgroup_params
 from palladium.errors import EmitError
 from palladium.trace import KernelSpec
 
-_WM, _WN = 2, 2  # SIMD groups along fragment rows and columns
 _PAD = 4
 
 
@@ -182,8 +187,7 @@ def lower_mesh_program(spec: KernelSpec, kernel_name: str | None = None) -> tupl
         ctype = msl_type(info.dtype)
         cursor.allocate(ctype, (rows * (columns + _PAD),), name=name, space="threadgroup")
         scope[var] = _Ref(name, info.shape, (columns + _PAD, 1), ctype, "threadgroup")
-    emit_fragment_coordinates(cursor, "_lane")
-    cursor.emit(f"const short _sm = 8 * (_sg / {_WN}) + _fm, _sn = 8 * (_sg % {_WN}) + _fn;")
+    emit_fragment_origin(cursor)
     _Lowering(cursor, threads).walk(spec.jaxpr.eqns, scope, spec.jaxpr.outvars)
     source = _kernel_source(kernel_name or spec.name, _threadgroup_params(spec), cursor, threads)
     return source, cursor.threadgroup_bytes
@@ -262,7 +266,7 @@ class _Lowering:
 
     def _broadcast(self, eqn: JaxprEqn, scope) -> _Value:
         operand = self._vector(self._value(eqn.invars[0], scope))
-        shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+        shape = shaped(eqn.outvars[0].aval).shape
         if isinstance(operand, (_Scalar, _Splat)):
             return _Splat(operand.expr, operand.ctype, shape)
         if isinstance(operand, _Indexed):
@@ -271,9 +275,8 @@ class _Lowering:
         raise EmitError("mesh programs broadcast scalars and vectors only")
 
     def _inline(self, eqn: JaxprEqn, scope, last_use, index) -> None:
-        nested = eqn.params[_NESTED[eqn.primitive.name]]
-        jaxpr = getattr(nested, "jaxpr", nested)
-        if getattr(nested, "consts", ()) or jaxpr.constvars:
+        jaxpr = eqn.params[_NESTED[eqn.primitive.name]]
+        if jaxpr.consts:
             raise EmitError("mesh programs cannot inline a nested jaxpr with constants")
         inner = {v: self._value(a, scope) for v, a in zip(jaxpr.invars, eqn.invars, strict=True)}
         live = {
@@ -340,12 +343,12 @@ class _Lowering:
                     writes.add(ref.expr)
             nested, atoms = None, eqn.invars
             if name == "scan":
-                nested = getattr(eqn.params["jaxpr"], "jaxpr", eqn.params["jaxpr"])
+                nested = eqn.params["jaxpr"]
             elif name == "while":
-                nested = eqn.params["body_jaxpr"].jaxpr
+                nested = eqn.params["body_jaxpr"]
                 atoms = eqn.invars[eqn.params["cond_nconsts"] :]
             elif name in _NESTED:
-                nested = getattr(eqn.params[_NESTED[name]], "jaxpr", eqn.params[_NESTED[name]])
+                nested = eqn.params[_NESTED[name]]
             if nested is not None:
                 inner = {
                     v: env.get(a)
@@ -450,7 +453,7 @@ class _Lowering:
             return f"*({space} {vector}*)({element})"
 
         cursor = self.cursor
-        with cursor.block(f"{UNROLL} for (short _c = 0; _c < {copies}; ++_c)"):
+        with cursor.unrolled(_c=copies):
             cursor.emit(f"const uint _e = _tid + _c * {self.threads};")
             guard = cursor.block(f"if (_e < {units})") if units % self.threads else nullcontext()
             with guard:
@@ -475,18 +478,13 @@ class _Lowering:
         return _Fragments(name, (shape[0], shape[1]), ctype)
 
     def _each_element(self, fragments: _Fragments):
+        """Loops over the elements `[i][j][c]` this lane holds of `fragments`."""
         fm, fn = self._fragment_counts(fragments.shape)
-        u = UNROLL
-        return (
-            self.cursor.block(f"{u} for (short i = 0; i < {fm}; ++i)"),
-            self.cursor.block(f"{u} for (short j = 0; j < {fn}; ++j)"),
-            self.cursor.block(f"{u} for (short c = 0; c < 2; ++c)"),
-        )
+        return self.cursor.unrolled(i=fm, j=fn, c=2)
 
     def _assign(self, target: _Fragments, value: object) -> None:
         """`target` = `value`, element by element."""
-        a, b, c = self._each_element(target)
-        with a, b, c:
+        with self._each_element(target):
             self.cursor.emit(f"{target.name}[i][j][c] = {self._element(value)};")
 
     def _element(self, value: object) -> str:
@@ -539,7 +537,7 @@ class _Lowering:
         self._reading(dot.b.ref)
         fm, fn = self._fragment_counts(target.shape)
         lda, ldb = dot.a.strides[0], dot.b.strides[0]
-        cursor, u = self.cursor, UNROLL
+        cursor = self.cursor
         a_ptr, b_ptr = cursor.fresh("_as"), cursor.fresh("_bs")
         cursor.emit(
             f"const threadgroup float* {a_ptr} = {self._pointer(dot.a)} + _sm * {lda} + _fn;"
@@ -548,36 +546,28 @@ class _Lowering:
         # transposed, those are columns kk + _fm of rows _sn + 16 j + {0, 1}.
         b_start = f"_sn * {ldb} + _fm" if dot.transposed else f"_fm * {ldb} + _sn"
         cursor.emit(f"const threadgroup float* {b_ptr} = {self._pointer(dot.b)} + {b_start};")
-        with cursor.block(f"{u} for (short kk = 0; kk < {dot.a.shape[1]}; kk += 8)"):
+        with cursor.block(f"{UNROLL} for (short kk = 0; kk < {dot.a.shape[1]}; kk += 8)"):
             cursor.emit(f"simdgroup_frag _a[{fm}], _b[{fn}];")
-            with cursor.block(f"{u} for (short i = 0; i < {fm}; ++i)"):
+            with cursor.unrolled(i=fm):
                 row = f"i * {8 * _WM * lda} + kk"
                 cursor.emit(f"_a[i] = simdgroup_frag({a_ptr}[{row}], {a_ptr}[{row} + 1]);")
-            with cursor.block(f"{u} for (short j = 0; j < {fn}; ++j)"):
+            with cursor.unrolled(j=fn):
                 if dot.transposed:
                     first, second = f"j * {8 * _WN * ldb} + kk", f"j * {8 * _WN * ldb} + {ldb} + kk"
                 else:
                     first = f"kk * {ldb} + j * {8 * _WN}"
                     second = f"{first} + 1"
                 cursor.emit(f"_b[j] = simdgroup_frag({b_ptr}[{first}], {b_ptr}[{second}]);")
-            with (
-                cursor.block(f"{u} for (short i = 0; i < {fm}; ++i)"),
-                cursor.block(f"{u} for (short j = 0; j < {fn}; ++j)"),
-            ):
-                cursor.emit(f"const short n = (i % 2) ? ({fn} - 1 - j) : j;")
-                cursor.emit(f"simdgroup_mma({target.name}[i][n], _a[i], _b[n]);")
+            emit_serpentine_products(cursor, target.name, fm, fn, "n")
 
     def _store(self, view: _View, fragments: _Fragments) -> None:
         if view.strides[1] != 1:
             raise EmitError("mesh programs store blocks with contiguous rows")
         self._writing(view.ref)
         fm, fn = self._fragment_counts(fragments.shape)
-        cursor, u = self.cursor, UNROLL
+        cursor = self.cursor
         pointer = self._pointer(view)
-        with (
-            cursor.block(f"{u} for (short i = 0; i < {fm}; ++i)"),
-            cursor.block(f"{u} for (short j = 0; j < {fn}; ++j)"),
-        ):
+        with cursor.unrolled(i=fm, j=fn):
             cursor.emit(
                 f"const uint _o = (_sm + i * {8 * _WM}) * {view.strides[0]} + _sn + j * {8 * _WN};"
             )
@@ -590,7 +580,7 @@ class _Lowering:
     def _elementwise(self, eqn: JaxprEqn, scope, last_use, index) -> _Value:
         operands = [self._vector(self._value(atom, scope)) for atom in eqn.invars]
         ctype = msl_type(shaped(eqn.outvars[0].aval).dtype)
-        shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+        shape = shaped(eqn.outvars[0].aval).shape
         if not shape:
             scalars = [op for op in operands if isinstance(op, _Scalar)]
             if len(scalars) != len(operands):
@@ -636,8 +626,7 @@ class _Lowering:
         if len(shape) != 2:
             raise EmitError("mesh programs combine vectors along one axis only")
         result = self._new_fragments(shape, ctype)
-        a, b, c = self._each_element(result)
-        with a, b, c:
+        with self._each_element(result):
             expression = scalar_expression(
                 self.cursor,
                 eqn,
@@ -650,10 +639,8 @@ class _Lowering:
         params = eqn.params
         consts, carries = (len(group) for group in scan_operands(eqn)[:2])
         body = params["jaxpr"]
-        if isinstance(body, ClosedJaxpr):
-            if body.consts:
-                raise EmitError("mesh programs cannot lower a loop body with constants")
-            body = body.jaxpr
+        if body.consts:
+            raise EmitError("mesh programs cannot lower a loop body with constants")
         if len(eqn.invars) != consts + carries or len(body.outvars) != carries:
             raise EmitError("mesh programs lower loops without scanned inputs or outputs")
         if params["reverse"]:
@@ -668,9 +655,9 @@ class _Lowering:
         if cond.consts or body.consts:
             raise EmitError("mesh programs cannot lower a loop body with constants")
         nc, nb = params["cond_nconsts"], params["body_nconsts"]
-        test = (cond.jaxpr, eqn.invars[:nc])
+        test = (cond, eqn.invars[:nc])
         consts = eqn.invars[nc : nc + nb]
-        self._loop("while (true)", body.jaxpr, consts, eqn, scope, last_use, index, test)
+        self._loop("while (true)", body, consts, eqn, scope, last_use, index, test)
 
     def _loop(self, header, body: Jaxpr, consts, eqn, scope, last_use, index, test=None) -> None:
         """Lower `body` under `header` with the carries of `eqn`, which follow
@@ -691,7 +678,7 @@ class _Lowering:
                 self.cursor.emit(f"{init.ctype} {name} = {init.expr};")
                 carry = _Scalar(name, init.ctype)
             else:
-                shape = tuple(int(d) for d in shaped(v.aval).shape)
+                shape = shaped(v.aval).shape
                 if (
                     isinstance(init, _Fragments)
                     and init.name not in invariant

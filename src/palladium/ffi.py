@@ -14,7 +14,6 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import jax
-import jax.custom_batching
 import numpy as np
 
 from palladium import _runtime
@@ -262,7 +261,7 @@ def pallas_lowering(ctx, *in_nodes, interpret: Any = False, **params):
         return default(ctx, *in_nodes, interpret=interpret, **params)
     from palladium.trace import spec_from_params
 
-    options = lowering_options(params, "metal")
+    options = lowering_options(params)
     spec = spec_from_params(params)
     check_dtypes(ctx.avals_in)
     check_threadgroup(options.threadgroup_dims)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import functools
 import hashlib
 import math
 from collections.abc import Sequence
@@ -33,11 +34,13 @@ from palladium.stablehlo.graph import (
     While,
     copy_of,
     dependencies,
+    dot_dimensions,
     guard_flag,
     is_short,
     is_stored,
     owns_slot,
     reachable,
+    transposed,
 )
 from palladium.stablehlo.kernel import (
     Kernel,
@@ -133,12 +136,7 @@ class Product:
             raise UnsupportedProgram(
                 "metal: stablehlo.dot_general only supports widening results to float32"
             )
-        a = node.attributes
-        lb, rb, lc, rc = (
-            a[key] for key in ("lhs_batch", "rhs_batch", "lhs_contract", "rhs_contract")
-        )
-        lf = tuple(d for d in range(len(lhs.shape)) if d not in lb + lc)
-        rf = tuple(d for d in range(len(rhs.shape)) if d not in rb + rc)
+        (lb, lf, lc), (rb, rf, rc) = dot_dimensions(node)
         return cls(
             math.prod(lhs.shape[d] for d in lb),
             math.prod(lhs.shape[d] for d in lf),
@@ -152,8 +150,7 @@ class Product:
 def permuted(value: Node, perm: tuple[int, ...], dtype: np.dtype) -> Node:
     """`value` with its dimensions in the order `perm`, converted to `dtype`."""
     if perm != tuple(range(len(value.shape))):
-        shape = tuple(value.shape[d] for d in perm)
-        value = Op("transpose", [value], value.dtype, shape, {"perm": perm})
+        value = transposed(value, perm)
     if value.dtype != dtype:
         value = Op("convert", [value], dtype, value.shape, {})
     return value
@@ -220,15 +217,15 @@ def copy_source(dtype: np.dtype) -> tuple[str, str]:
 def content_named(source: str, name: str) -> tuple[str, str]:
     """`source` and its kernel `name`, renamed after what the kernel computes.
 
-    The scheduler names a kernel after its position among the launches, which
-    is unique but differs between kernels with the same body: the blocks of a
-    network would each compile their own copy. Named by a hash of the source,
-    equal kernels are one pipeline in the plugin's cache and in Metal's.
+    The scheduler names a kernel after the kind of launch it is for, which
+    the blocks of a network share. Named by a hash of the source as well,
+    equal kernels are one pipeline in the plugin's cache and in Metal's, and
+    different ones are apart.
     """
     declaration = f"kernel void {name}("
     assert source.count(declaration) == 1
     digest = hashlib.blake2b(source.replace(declaration, "").encode(), digest_size=8).digest()
-    unique = f"{name.rsplit('_', 1)[0]}_{int.from_bytes(digest, 'big')}"
+    unique = f"{name}_{int.from_bytes(digest, 'big')}"
     return source.replace(declaration, f"kernel void {unique}("), unique
 
 
@@ -247,15 +244,16 @@ class Scheduler:
         # Ops materialized for the buffer limit or for branches.
         self.stored: set[Node] = set()
         self.visited: set[Node] = set()
-        self.loop_slots: dict[While, list[int]] = {}
-        self.reduction_slots: dict[VariadicReduce, list[int]] = {}
-        self.dispatch_slots: dict[Dispatch, list[int]] = {}
-        self.host_slots: dict[Host, list[int]] = {}
-        # Products recognized as attention, or None for those that are not.
-        self.attentions: dict[Op, Attention | None] = {}
+        # A loop, reduction, dispatch, host call or sort is scheduled once,
+        # for all of its results, and a node is matched as attention once.
+        self.schedule_loop = functools.cache(self._schedule_loop)
+        self.schedule_variadic = functools.cache(self._schedule_variadic)
+        self.schedule_dispatch = functools.cache(self._schedule_dispatch)
+        self.schedule_host = functools.cache(self._schedule_host)
+        self.schedule_sort = functools.cache(self._schedule_sort)
+        self.attention = functools.cache(self._attention)
         # How many nodes read each node, among those `compile` schedules.
         self.uses: collections.Counter[Node] = collections.Counter()
-        self.sort_slots: dict[Sort, list[int]] = {}
         # Buffers read by node, for one size of `stored`.
         self.read_sets: dict[Node, tuple[int, set[Node]]] = {}
 
@@ -322,22 +320,18 @@ class Scheduler:
         source, name = content_named(source, name)
         self.launches.append(Launch(source, name, tuple(bound), grid, threads, math_mode))
 
-    def schedule_variadic(self, node: ReductionResult) -> int:
-        """The slot of one result of a multi-result reduction, launched once for all."""
-        reduction = node.reduction
-        if reduction in self.reduction_slots:
-            return self.reduction_slots[reduction][node.index]
-        requested = reduction  # the memo's key: a chunked fold rebinds `reduction`
+    def _schedule_variadic(self, reduction: VariadicReduce, shape: tuple[int, ...]) -> list[int]:
+        """The slots of the results, each of `shape`, of a multi-result
+        reduction, launched once for all."""
         outputs: list[Node] = [
-            ReductionResult(reduction, k, value.dtype, node.shape)
+            ReductionResult(reduction, k, value.dtype, shape)
             for k, value in enumerate(reduction.body)
         ]
         for result in outputs:
             self.fresh(result)
         self.bound([*reduction.inputs, *reduction.initial], len(outputs))
-        shape = reduction.inputs[0].shape
-        size = math.prod(shape[d] for d in reduction.dims)
-        if size >= VARIADIC_CHUNKED and math.prod(node.shape) < 128:
+        size = math.prod(reduction.inputs[0].shape[d] for d in reduction.dims)
+        if size >= VARIADIC_CHUNKED and math.prod(shape) < 128:
             # A long fold to few results, an argmax over a flattened image,
             # say, would run on a thread per result. StableHLO leaves the
             # order of a reduction open and lets the initial values enter
@@ -345,8 +339,8 @@ class Scheduler:
             # order: for an associative body, the result of the plain fold.
             chunk = 1 << math.ceil(math.log2(size) / 2)
             chunks = math.ceil(size / chunk)
-            partials: list[Node] = [self.buffer(o.dtype, (*node.shape, chunks)) for o in outputs]
-            name = f"variadic_reduce_{len(self.launches)}"
+            partials: list[Node] = [self.buffer(o.dtype, (*shape, chunks)) for o in outputs]
+            name = "variadic_reduce"
             kernel = self.new_kernel(partials[0].shape)
             source = variadic_reduction_source(kernel, reduction, partials, name, chunk)
             self.launch(kernel, source, name, partials, math_mode=SAFE)
@@ -355,20 +349,16 @@ class Scheduler:
                 reduction.initial,
                 reduction.parameters,
                 reduction.body,
-                (len(node.shape),),
+                (len(shape),),
             )
-        kernel = self.new_kernel(node.shape)
-        name = f"variadic_reduce_{len(self.launches)}"
+        kernel = self.new_kernel(shape)
+        name = "variadic_reduce"
         source = variadic_reduction_source(kernel, reduction, outputs, name)
         self.launch(kernel, source, name, outputs, math_mode=SAFE)
-        self.reduction_slots[requested] = [self.slot_of[result] for result in outputs]
-        return self.reduction_slots[requested][node.index]
+        return [self.slot_of[result] for result in outputs]
 
-    def schedule_dispatch(self, node: DispatchResult) -> int:
-        """The slot of one result of a Palladium kernel, launched once per batch element."""
-        dispatch = node.dispatch
-        if dispatch in self.dispatch_slots:
-            return self.dispatch_slots[dispatch][node.index]
+    def _schedule_dispatch(self, dispatch: Dispatch) -> list[int]:
+        """The slots of the results of a Palladium kernel, launched once per batch element."""
         inputs = [self.materialize(x) for x in dispatch.inputs]
         outputs = []
         for k, result in enumerate(dispatch.results):
@@ -392,13 +382,10 @@ class Scheduler:
                     tuple(element * s for s in dispatch.strides) if element else (),
                 )
             )
-        self.dispatch_slots[dispatch] = outputs
-        return outputs[node.index]
+        return outputs
 
-    def schedule_host(self, host: Host) -> list[int]:
+    def _schedule_host(self, host: Host) -> list[int]:
         """The slots of a host call's results, after the step that runs it."""
-        if host in self.host_slots:
-            return self.host_slots[host]
         inputs = [self.materialize(x) for x in host.inputs]
         if host.guards:
             # In a conditional branch: skip the call unless the branch is taken.
@@ -410,7 +397,6 @@ class Scheduler:
         self.launches.append(
             HostCall(host.function, tuple(inputs + outputs), len(inputs), types, host.name)
         )
-        self.host_slots[host] = outputs
         return outputs
 
     def materialize(self, node: Node) -> int:
@@ -420,16 +406,14 @@ class Scheduler:
             if isinstance(node, Constant) and node.splat is None:
                 self.add_constant(node)
             else:
-                name = f"init_{len(self.launches)}"
                 kernel = self.new_kernel(node.shape)
-                source = kernel.source([node], name)
+                source = kernel.source([node], "init")
                 if len(kernel.buffers) >= MAX_BUFFERS:
                     self.shrink(node)
-                    name = f"init_{len(self.launches)}"
                     kernel = self.new_kernel(node.shape)
-                    source = kernel.source([node], name)
+                    source = kernel.source([node], "init")
                 self.fresh(node)
-                self.launch(kernel, source, name, [node])
+                self.launch(kernel, source, "init", [node])
         return self.slot_of[node]
 
     def reads(self, node: Node) -> set[Node]:
@@ -476,7 +460,7 @@ class Scheduler:
                 raise UnsupportedProgram(f"metal: a kernel reads over {MAX_BUFFERS} buffers")
             self.store(max(fused, key=lambda n: len(self.reads(n))))
 
-    def schedule_loop(self, loop: While) -> list[int]:
+    def _schedule_loop(self, loop: While) -> list[int]:
         """The slots of the loop's results, after the steps that run it.
 
         A loop in a conditional branch that the host drives, or that calls
@@ -484,8 +468,6 @@ class Scheduler:
         Its inputs are computed before, since values outside the loop may
         read them too.
         """
-        if loop in self.loop_slots:
-            return self.loop_slots[loop]
         if not loop.guards:
             return self.replay_loop(loop)
         flag = self.materialize(guard_flag(loop.guards))
@@ -501,11 +483,9 @@ class Scheduler:
         """The slots of the loop's results, after replaying its body `trips` times."""
         count = len(loop.results)
         if loop.trips is None:
-            self.loop_slots[loop] = self.schedule_dynamic_loop(loop)
-            return self.loop_slots[loop]
+            return self.schedule_dynamic_loop(loop)
         if not loop.trips:
-            self.loop_slots[loop] = [self.materialize(n) for n in loop.inputs[:count]]
-            return self.loop_slots[loop]
+            return [self.materialize(n) for n in loop.inputs[:count]]
         current = [self.materialize(node) for node in loop.inputs]
         body = loop_body(loop)
         if len(self.launches) + loop.trips * len(body.steps) > 100_000:
@@ -518,8 +498,7 @@ class Scheduler:
             bindings = fixed | dict(enumerate(current)) | banks[iteration % 2]
             self.launches.extend(rebound(item, bindings) for item in body.steps)
             current = [bindings[s] for s in body.outputs] + current[count:]
-        self.loop_slots[loop] = current[:count]
-        return self.loop_slots[loop]
+        return current[:count]
 
     def schedule_dynamic_loop(self, loop: While) -> list[int]:
         """The slots of the results of a loop whose condition the host reads.
@@ -638,11 +617,11 @@ class Scheduler:
     def launch_node(self, node: Node) -> None:
         """The launches of `node` itself; its dependencies are scheduled."""
         if isinstance(node, ReductionResult):
-            self.slot_of[node] = self.schedule_variadic(node)
+            self.slot_of[node] = self.schedule_variadic(node.reduction, node.shape)[node.index]
         elif isinstance(node, LoopResult):
             self.slot_of[node] = self.schedule_loop(node.loop)[node.index]
         elif isinstance(node, DispatchResult):
-            self.slot_of[node] = self.schedule_dispatch(node)
+            self.slot_of[node] = self.schedule_dispatch(node.dispatch)[node.index]
         elif isinstance(node, HostResult):
             self.slot_of[node] = self.schedule_host(node.host)[node.index]
         elif isinstance(node, SortResult):
@@ -674,9 +653,9 @@ class Scheduler:
             self.store(x)
         self.bound([x, init])
         self.fresh(node)
-        name = f"reduce_{len(self.launches)}"
         kernel = self.new_kernel(node.shape)
-        self.launch(kernel, reduction_source(kernel, node, node, name), name, [node], 128)
+        source = reduction_source(kernel, node, node, "reduce")
+        self.launch(kernel, source, "reduce", [node], 128)
 
     def schedule_scatter(self, node: Op) -> None:
         """A scatter: a copy of the operand, then one thread per update
@@ -693,7 +672,7 @@ class Scheduler:
         self.bound([indices, updates])
         self.fresh(node)
         kernel = self.new_kernel(node.shape)
-        name = f"scatter_init_{len(self.launches)}"
+        name = "scatter_init"
         if not math.prod(updates.shape) or not math.prod(node.shape):
             self.launch(kernel, kernel.source([x], name), name, [node])
             return
@@ -705,27 +684,24 @@ class Scheduler:
             source = kernel.source([x], name)
         self.launch(kernel, source, name, [target])
         kernel = self.new_kernel(updates.shape)
-        name = f"scatter_{len(self.launches)}"
         # This grid covers updates, not output elements.
         self.launch(
             kernel,
-            scatter_source(kernel, node, target, name),
-            name,
+            scatter_source(kernel, node, target, "scatter"),
+            "scatter",
             [target],
             grid=math.prod(updates.shape),
             math_mode=SAFE,
         )
         if words:
             kernel = self.new_kernel(node.shape)
-            name = f"scatter_unpack_{len(self.launches)}"
+            name = "scatter_unpack"
             self.launch(kernel, unpacked_source(kernel, target, node, name), name, [node])
 
-    def schedule_sort(self, sort: Sort) -> list[int]:
+    def _schedule_sort(self, sort: Sort) -> list[int]:
         """The slots of a sort's results: a merge sort along the dimension,
         one launch per doubling of the sorted runs, between two banks of
         buffers so the last pass writes the results."""
-        if sort in self.sort_slots:
-            return self.sort_slots[sort]
         if 2 * len(sort.inputs) + 1 > MAX_BUFFERS:
             # A pass reads and writes every operand, and reads the run widths.
             raise UnsupportedProgram(
@@ -737,7 +713,6 @@ class Scheduler:
         n = shape[sort.dim] if shape else 1
         passes = (n - 1).bit_length() if math.prod(shape) else 0
         if not passes:
-            self.sort_slots[sort] = inputs
             return inputs
         results = [self.buffer(x.dtype, x.shape) for x in sort.inputs]
         spare = [self.buffer(x.dtype, x.shape) for x in sort.inputs] if passes > 1 else []
@@ -747,9 +722,8 @@ class Scheduler:
         )
         self.add_constant(widths)
         kernel = self.new_kernel(shape)
-        name = f"sort_pass_{len(self.launches)}"
-        source = sort_pass_source(kernel, sort, list(sort.inputs), widths, results, name)
-        source, name = content_named(source, name)
+        source = sort_pass_source(kernel, sort, list(sort.inputs), widths, results, "sort_pass")
+        source, name = content_named(source, "sort_pass")
         # The sources bind first, in order, then the widths.
         assert list(kernel.buffers) == [*dict.fromkeys(sort.inputs), widths]
         reads = inputs
@@ -761,29 +735,26 @@ class Scheduler:
             offsets += (0,) * len(writes)
             self.launches.append(Launch(source, name, slots, math.prod(shape), 0, SAFE, offsets))
             reads = writes
-        self.sort_slots[sort] = banks[0]
         return banks[0]
 
-    def attention(self, node: Node) -> Attention | None:
+    def _attention(self, node: Node) -> Attention | None:
         """`node` as attention, if it is one the kernel can run."""
         if not isinstance(node, Op) or node.name != "dot_general":
             return None
-        if node not in self.attentions:
-            found = match(node, self.uses)
-            if found:
-                try:
-                    attention_source(
-                        found.heads, found.queries, found.keys, found.head_dim, found.scale
-                    )
-                except EmitError:
-                    found = None
-            self.attentions[node] = found
-        return self.attentions[node]
+        found = match(node, self.uses)
+        if found:
+            try:
+                attention_source(
+                    found.heads, found.queries, found.keys, found.head_dim, found.scale
+                )
+            except EmitError:
+                return None
+        return found
 
     def schedule_attention(self, node: Op) -> None:
         """Attention as one kernel: a threadgroup per tile of queries, with
         each head a batch, so operands bind in the layout they are stored."""
-        found = self.attentions[node]
+        found = self.attention(node)
         assert found is not None
         heads, queries, keys, head_dim = found.heads, found.queries, found.keys, found.head_dim
         source, name, grid, threadgroup = attention_source(
@@ -809,9 +780,8 @@ class Scheduler:
         if not k:
             # Nothing to contract: the product is zero, and reads neither operand.
             kernel = self.new_kernel(node.shape)
-            name = f"empty_dot_{len(self.launches)}"
             zero = Constant(node.dtype, node.shape, 0)
-            self.launch(kernel, kernel.source([zero], name), name, [node])
+            self.launch(kernel, kernel.source([zero], "empty_dot"), "empty_dot", [node])
             return
         lhs, rhs = node.operands
         left = permuted(lhs, product.left, node.dtype)
@@ -841,8 +811,7 @@ class Scheduler:
             )
             total = Op("reshape", [total], node.dtype, node.shape, {})
             kernel = self.new_kernel(node.shape)
-            name = f"split_k_sum_{len(self.launches)}"
-            self.launch(kernel, kernel.source([total], name), name, [node])
+            self.launch(kernel, kernel.source([total], "split_k_sum"), "split_k_sum", [node])
 
     def packed(self, value: Node, shape: tuple[int, ...]) -> int:
         """The slot holding `value` in row-major order, read as `shape`.
@@ -899,8 +868,8 @@ class Scheduler:
             if len(kernels[0][0].buffers) + len(nodes) > MAX_BUFFERS:
                 kernels = [self.fuse(shape, group) for group in self.bins(shape, nodes)]
             for kernel, stores, targets in kernels:
-                name = f"fused_{len(self.launches)}"
-                self.launch(kernel, kernel.render(targets, name, stores), name, targets, size=size)
+                source = kernel.render(targets, "fused", stores)
+                self.launch(kernel, source, "fused", targets, size=size)
 
     def fuse(
         self, shape: tuple[int, ...], nodes: list[Node]

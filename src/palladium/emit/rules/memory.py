@@ -11,7 +11,6 @@ from palladium.emit.addressing import ref_view
 from palladium.emit.core import Cursor, Environment, declare, emit_jaxpr, rule, shaped
 from palladium.emit.rules.control import _consumed_only_as_scan_xs
 from palladium.emit.rules.elementwise import _fuses_into_consumer
-from palladium.errors import EmitError
 
 
 @rule("get")
@@ -28,7 +27,7 @@ def _rule_get(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     """
     indexer_args = eqn.params["tree"].unflatten(eqn.invars[1:])
     src = env.val(eqn.invars[0])
-    out_shape = tuple(int(d) for d in shaped(eqn.outvars[0].aval).shape)
+    out_shape = shaped(eqn.outvars[0].aval).shape
     if indexer_args:
         (indexer,) = indexer_args
         src = ref_view(env, src, indexer)
@@ -98,11 +97,7 @@ def _rule_swap(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 def _inline_jit(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     """Inline a jit-wrapped call, or a function with a custom derivative rule
     such as `jax.nn.softmax`, by walking its body jaxpr."""
-    inner: Jaxpr = eqn.params["jaxpr" if eqn.primitive.name == "jit" else "call_jaxpr"]
-    body = inner.jaxpr
-    if inner.consts:
-        raise EmitError("jit with consts is unsupported")
-
+    body: Jaxpr = eqn.params["jaxpr" if eqn.primitive.name == "jit" else "call_jaxpr"]
     invals = [env.val(invar) for invar in eqn.invars]
     for inner_out, outer_out in zip(body.outvars, eqn.outvars, strict=True):
         if isinstance(inner_out, Var) and body.outvars.count(inner_out) == 1:

@@ -7,9 +7,10 @@ from contextlib import nullcontext
 
 import numpy as np
 from jax.experimental import pallas as pl
-from jax.extend.core import ClosedJaxpr, Jaxpr, JaxprEqn, Literal, Var
+from jax.extend.core import Jaxpr, JaxprEqn, Literal, Var
 
 from palladium.device import device_limits
+from palladium.emit.addressing import full_block_shape
 from palladium.emit.core import Cursor, literal
 from palladium.errors import EmitError
 from palladium.trace import KernelSpec
@@ -17,13 +18,11 @@ from palladium.trace import KernelSpec
 from ._shared import (
     SIMD_WIDTH,
     SIMDGROUPS,
-    UNROLL,
+    _check_matrix_dot,
     _index_map_is,
     _kernel_source,
     _producers,
     _shape,
-    _TensorOpsMatmul,
-    _unsqueezed,
 )
 from .simdgroup import _MMA, emit_fragment_coordinates
 from .softmax import emit_online_softmax_fragments
@@ -97,12 +96,7 @@ def lower_attention(spec: KernelSpec, kernel_name: str | None = None) -> tuple[s
     if len(scans) != 1:
         raise EmitError("tensorops attention requires one top-level scan region")
     (scan,) = scans
-    body = scan.params["jaxpr"]
-    if isinstance(body, ClosedJaxpr):
-        body = body.jaxpr
-    if not isinstance(body, Jaxpr):
-        raise EmitError("tensorops attention scan has no jaxpr body")
-    plan = _analyze_attention(spec, scan, body)
+    plan = _analyze_attention(spec, scan, scan.params["jaxpr"])
     staged_bytes = 2 * plan.tile_k * (plan.dim + _PAD) * 4
     limit = device_limits().get("max_threadgroup_memory_length", 32768)
     if plan.tile_q % (8 * SIMDGROUPS) or staged_bytes > limit:
@@ -118,7 +112,7 @@ def lower_attention(spec: KernelSpec, kernel_name: str | None = None) -> tuple[s
 class _Dataflow:
     """Producers of one jaxpr, and which equations the recognizer has matched.
 
-    The emitters write the online-softmax algorithm themselves, so a kernel is
+    The emitter writes the online-softmax algorithm itself, so a kernel is
     that algorithm only if every equation has a role in it: `unmatched` lists
     the ones that have none.
     """
@@ -182,10 +176,8 @@ class _Dataflow:
         if eqn.primitive.name != "jit":
             return None
         inner = eqn.params["jaxpr"]
-        if isinstance(inner, ClosedJaxpr):
-            if inner.consts:
-                return None
-            inner = inner.jaxpr
+        if inner.consts:
+            return None
         flow = _Dataflow(inner)
         select = flow.find(inner.outvars[0], "select_n")
         if select is None or len(select.invars) != 3 or len(inner.outvars) != 1:
@@ -254,7 +246,7 @@ def _row_broadcast(flow: _Dataflow, atom, rows: int, role: str):
 def _analyze_attention(spec: KernelSpec, scan: JaxprEqn, body: Jaxpr) -> _AttentionPlan:
     """Match the whole kernel against online-softmax attention.
 
-    The emitters reproduce the algorithm rather than translate equations, so
+    The emitter reproduces the algorithm rather than translating equations, so
     this accepts a kernel only when every equation of the scan body and of
     the program around it is one of the algorithm's, wired as it requires.
     Anything else raises EmitError, and the "auto" policy then emits the
@@ -285,7 +277,7 @@ def _analyze_attention(spec: KernelSpec, scan: JaxprEqn, body: Jaxpr) -> _Attent
         raise EmitError("tensorops attention Q, K, V, and output shapes are incompatible")
     if value.full_block_shape != key.full_block_shape:
         raise EmitError("tensorops attention requires explicit query and key/value block shapes")
-    q_block, k_block = _unsqueezed(query.full_block_shape), _unsqueezed(key.full_block_shape)
+    q_block, k_block = full_block_shape(query), full_block_shape(key)
     if q_block[0] != 1 or q_block[2:] != (1, dim) or k_block != (1, key_length, 1, dim):
         raise EmitError("tensorops attention requires (1, BQ, 1, D) and full-sequence K/V blocks")
     tile_q = q_block[1]
@@ -499,8 +491,8 @@ def _analyze_attention(spec: KernelSpec, scan: JaxprEqn, body: Jaxpr) -> _Attent
             f"tensorops attention kernel has operations outside online-softmax attention: {names}"
         )
 
-    for dot in (score_dot, value_dot):  # raises unless a row-major matrix contraction
-        _TensorOpsMatmul.from_eqn(dot, flow.producers, name="dot", accumulate=False)
+    for dot in (score_dot, value_dot):
+        _check_matrix_dot(dot)
     return _AttentionPlan(
         query_length=query_length,
         key_length=key_length,
@@ -523,7 +515,7 @@ def _match_logsumexp(
     if (
         info.dtype != np.float32
         or tuple(info.array_shape) != (batch, heads, query_length)
-        or _unsqueezed(info.full_block_shape) != (1, 1, tile_q)
+        or full_block_shape(info) != (1, 1, tile_q)
         or not _index_map_is(info, (0, 1, 2))
     ):
         raise EmitError(
@@ -616,7 +608,6 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
     rows = tile_q // SIMDGROUPS
     fragment_rows, key_fragments, dim_fragments = rows // 8, tile_k // 8, dim // 8
     stride, ld = heads * dim, dim + _PAD
-    u = UNROLL
     cursor = Cursor()
     cursor.require("simdgroup_mma", _MMA)
     keys = cursor.allocate("float", (tile_k * ld,), name="_K", space="threadgroup")
@@ -630,11 +621,11 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
     cursor.emit(f"simdgroup_frag _q[{fragment_rows}][{dim_fragments}];")
     cursor.emit(f"simdgroup_frag _o[{fragment_rows}][{dim_fragments}];")
     cursor.emit(f"float _m[{fragment_rows}], _l[{fragment_rows}];")
-    with cursor.block(f"{u} for (short i = 0; i < {fragment_rows}; ++i)"):
+    with cursor.unrolled(i=fragment_rows):
         cursor.emit("_m[i] = -INFINITY;")
         cursor.emit("_l[i] = 0.0f;")
         cursor.emit(f"device const float* _qr = query + q_base + (_row0 + 8 * i) * {stride} + _fn;")
-        with cursor.block(f"{u} for (short d = 0; d < {dim_fragments}; ++d)"):
+        with cursor.unrolled(d=dim_fragments):
             cursor.emit("_q[i][d] = simdgroup_frag(_qr[8 * d], _qr[8 * d + 1]);")
             cursor.emit("_o[i][d] = simdgroup_frag(0);")
 
@@ -648,7 +639,7 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
     )
     with cursor.block(f"for (uint k_start = 0; k_start < {stop}; k_start += {tile_k})"):
         cursor.barrier()
-        with cursor.block(f"{u} for (short _c = 0; _c < {copies}; ++_c)"):
+        with cursor.unrolled(_c=copies):
             cursor.emit(f"const short _e = tid + _c * {threads};")
             guard = cursor.block(f"if (_e < {vectors})") if vectors % threads else nullcontext()
             with guard:
@@ -661,22 +652,16 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
                     )
         cursor.barrier()
         cursor.emit(f"simdgroup_frag _s[{fragment_rows}][{key_fragments}];")
-        with (
-            cursor.block(f"{u} for (short i = 0; i < {fragment_rows}; ++i)"),
-            cursor.block(f"{u} for (short j = 0; j < {key_fragments}; ++j)"),
-        ):
+        with cursor.unrolled(i=fragment_rows, j=key_fragments):
             cursor.emit("_s[i][j] = simdgroup_frag(0);")
         cursor.emit("// Scores: K is staged by key, so the K^T fragment reads down columns.")
-        with (
-            cursor.block(f"{u} for (short d = 0; d < {dim_fragments}; ++d)"),
-            cursor.block(f"{u} for (short j = 0; j < {key_fragments}; ++j)"),
-        ):
+        with cursor.unrolled(d=dim_fragments, j=key_fragments):
             column = f"{keys.expr}[(8 * j + _fn) * {ld} + 8 * d + _fm]"
             cursor.emit(
                 f"simdgroup_frag _b = simdgroup_frag({column}, "
                 f"{keys.expr}[(8 * j + _fn + 1) * {ld} + 8 * d + _fm]);"
             )
-            with cursor.block(f"{u} for (short i = 0; i < {fragment_rows}; ++i)"):
+            with cursor.unrolled(i=fragment_rows):
                 cursor.emit("simdgroup_mma(_s[i][j], _q[i][d], _b);")
         emit_online_softmax_fragments(
             cursor,
@@ -693,21 +678,15 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
             else None,
         )
         cursor.emit("// Probabilities are already in the A-operand layout of the next product.")
-        with (
-            cursor.block(f"{u} for (short j = 0; j < {key_fragments}; ++j)"),
-            cursor.block(f"{u} for (short d = 0; d < {dim_fragments}; ++d)"),
-        ):
+        with cursor.unrolled(j=key_fragments, d=dim_fragments):
             row = f"{values.expr}[(8 * j + _fm) * {ld} + 8 * d + _fn"
             cursor.emit(f"simdgroup_frag _b = simdgroup_frag({row}], {row} + 1]);")
-            with cursor.block(f"{u} for (short i = 0; i < {fragment_rows}; ++i)"):
+            with cursor.unrolled(i=fragment_rows):
                 cursor.emit("simdgroup_mma(_o[i][d], _s[i][j], _b);")
 
-    with cursor.block(f"{u} for (short i = 0; i < {fragment_rows}; ++i)"):
+    with cursor.unrolled(i=fragment_rows):
         cursor.emit(f"device float* _out = output + q_base + (_row0 + 8 * i) * {stride} + _fn;")
-        with (
-            cursor.block(f"{u} for (short d = 0; d < {dim_fragments}; ++d)"),
-            cursor.block(f"{u} for (short c = 0; c < 2; ++c)"),
-        ):
+        with cursor.unrolled(d=dim_fragments, c=2):
             cursor.emit("_out[8 * d + c] = (_o[i][d][c] / _l[i]);")
         if plan.logsumexp:  # the four lanes of a row hold the same state; one writes it
             row = f"(group.x * {heads} + group.y) * {plan.query_length} + _row0 + 8 * i"

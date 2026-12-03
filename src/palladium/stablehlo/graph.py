@@ -36,16 +36,22 @@ _DTYPES = {
 _BOOL = np.dtype(np.bool_)
 
 
+def is_complex(t: ir.Type) -> bool:
+    """Whether an IR type is a tensor of complex elements; a token is none."""
+    return isinstance(t, ir.RankedTensorType) and isinstance(t.element_type, ir.ComplexType)
+
+
 def tensor_type(value: ir.Value) -> tuple[np.dtype, tuple[int, ...]]:
-    if str(value.type) == "!stablehlo.token":
+    if stablehlo.TokenType.isinstance(value.type):
         # The token of an ordered effect carries no data: an empty buffer.
         # Host steps run in program order without it.
         return np.dtype(np.bool_), (0,)
     t = ir.RankedTensorType(value.type)
-    name = str(t.element_type)
-    if name == "complex<f32>":
+    element = t.element_type
+    if isinstance(element, ir.ComplexType) and isinstance(element.element_type, ir.F32Type):
         # A pair of floats per element, real part first (see complex_numbers).
         return _DTYPES["f32"], (*t.shape, 2)
+    name = str(element)
     if name not in _DTYPES:
         raise UnsupportedProgram(f"metal: element type {name} is not supported")
     return _DTYPES[name], tuple(t.shape)
@@ -252,6 +258,22 @@ def host_call(
 def copy_of(node: Node) -> Op:
     """A distinct node with the values of `node`, for a buffer of its own."""
     return Op("reshape", [node], node.dtype, node.shape, {})
+
+
+def transposed(x: Node, perm: Sequence[int]) -> Op:
+    """`x` with its dimensions in the order `perm`."""
+    return Op("transpose", [x], x.dtype, tuple(x.shape[d] for d in perm), {"perm": perm})
+
+
+def dot_dimensions(node: Op) -> list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]]:
+    """The batch, free and contracting dimensions of each operand of a dot_general."""
+    a = node.attributes
+    dims = []
+    for side, x in zip(("lhs", "rhs"), node.operands, strict=True):
+        batch, contract = a[f"{side}_batch"], a[f"{side}_contract"]
+        free = tuple(d for d in range(len(x.shape)) if d not in batch + contract)
+        dims.append((batch, free, contract))
+    return dims
 
 
 def dependencies(node: Node) -> list[Node]:
@@ -776,14 +798,7 @@ def _grouped_product(
     )
     if math.prod(window) * inputs <= SHORT_REDUCTION:
         product = _summed_products(product)
-    order = (*range(1, 2 + rank), 0, 2 + rank)
-    grouped = Op(
-        "transpose",
-        [product],
-        dtype,
-        tuple(product.shape[k] for k in order),
-        {"perm": order},
-    )
+    grouped = transposed(product, (*range(1, 2 + rank), 0, 2 + rank))
     return Op("reshape", [grouped], dtype, (rows, *outputs, out_features), {})
 
 
@@ -844,9 +859,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
     perm = (*kernel_spatial, d.kernel_input_feature_dimension, d.kernel_output_feature_dimension)
     kernel = rhs
     if perm != tuple(range(len(perm))):
-        kernel = Op(
-            "transpose", [rhs], rhs.dtype, tuple(rhs.shape[p] for p in perm), {"perm": perm}
-        )
+        kernel = transposed(rhs, perm)
     phased = (
         groups == 1
         and any(n > 1 for n in lhs_dilation)
@@ -913,14 +926,7 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
                 (batch, *reduced, *taps, features),
                 {**attributes, "shared": True},
             )
-            order = (*range(rank, 2 * rank + 1), *range(rank), 2 * rank + 1)
-            tapped = Op(
-                "transpose",
-                [tapped],
-                kernel.dtype,
-                tuple(tapped.shape[k] for k in order),
-                {"perm": order},
-            )
+            tapped = transposed(tapped, (*range(rank, 2 * rank + 1), *range(rank), 2 * rank + 1))
             phased_product = _dot(
                 [patches, tapped],
                 dtype,
@@ -959,23 +965,14 @@ def _convolution(op, lhs: Node, rhs: Node) -> Node:
             )
         # To (batch, reduced, phase, ..., feature): output position o is
         # reduced * n + phase.
-        interleaved = Op(
-            "transpose",
-            [phased_product],
-            dtype,
-            tuple(phased_product.shape[k] for k in interleave),
-            {"perm": interleave},
-        )
+        interleaved = transposed(phased_product, interleave)
         product = Op("reshape", [interleaved], dtype, (batch, *outputs, kernel.shape[-1]), {})
     # The product is (batch, spatial..., feature); the result's layout may differ.
-    order = [0] * len(shape)
-    order[d.output_batch_dimension] = 0
-    order[d.output_feature_dimension] = rank + 1
-    for k, o in enumerate(output_spatial):
-        order[o] = 1 + k
+    layout = (d.output_batch_dimension, *output_spatial, d.output_feature_dimension)
+    order = np.argsort(layout).tolist()
     if order == list(range(len(shape))):
         return product
-    return Op("transpose", [product], dtype, shape, {"perm": order})
+    return transposed(product, order)
 
 
 def _summed_products(node: Op) -> Op:
@@ -983,10 +980,7 @@ def _summed_products(node: Op) -> Op:
     against each other: for integers and booleans, since the GEMM kernels are
     floating, and for contractions too short to be worth one."""
     lhs, rhs = node.operands
-    a = node.attributes
-    lb, rb, lc, rc = (a[key] for key in ("lhs_batch", "rhs_batch", "lhs_contract", "rhs_contract"))
-    lf = tuple(d for d in range(len(lhs.shape)) if d not in lb + lc)
-    rf = tuple(d for d in range(len(rhs.shape)) if d not in rb + rc)
+    (lb, lf, lc), (rb, rf, rc) = dot_dimensions(node)
     contracted = tuple(lhs.shape[d] for d in lc)
     full = (*node.shape, *contracted)
     batch, left, right = len(lb), len(lf), len(rf)
@@ -994,8 +988,7 @@ def _summed_products(node: Op) -> Op:
     def spread(x: Node, perm: tuple[int, ...], positions: list[int]) -> Op:
         if x.dtype != node.dtype:
             x = Op("convert", [x], node.dtype, x.shape, {})
-        shape = tuple(x.shape[d] for d in perm)
-        x = Op("transpose", [x], node.dtype, shape, {"perm": list(perm)})
+        x = transposed(x, list(perm))
         return Op("broadcast_in_dim", [x], node.dtype, full, {"dims": positions})
 
     last = list(range(batch + left + right, len(full)))
@@ -1083,7 +1076,7 @@ def _host_callback(op, inputs: list[Node]) -> Host:
     types = [tensor_type(value) for value in op.results]
     effect = "has_side_effect" in a and ir.BoolAttr(a["has_side_effect"]).value
     complex_in, complex_out = (
-        ["complex<" in str(value.type) for value in values] for values in (op.operands, op.results)
+        [is_complex(value.type) for value in values] for values in (op.operands, op.results)
     )
     if any(complex_in) or any(complex_out):
         function = _on_complex(function, complex_in, complex_out)
@@ -1117,11 +1110,7 @@ def import_graph(
     effect, with the number of ops that took, inlined ones counted per call."""
     from palladium.stablehlo import complex_numbers  # it builds this module's nodes
 
-    functions = {
-        ir.StringAttr(op.attributes["sym_name"]).value: op
-        for op in module.body.operations
-        if op.operation.name == "func.func"
-    }
+    functions = ir.SymbolTable(module.operation)
 
     # Host calls with effects, per region being walked; calls inline into
     # their caller's.
@@ -1210,7 +1199,7 @@ def import_graph(
                 name.startswith("stablehlo.")
                 and name not in _COMPLEX_PARTWISE
                 and not _is_host_call(op)
-                and any(complex_numbers.is_complex(v) for v in (*op.operands, *op.results))
+                and any(is_complex(v.type) for v in (*op.operands, *op.results))
             ):
                 if len(op.results) != 1:
                     raise UnsupportedProgram(f"metal: {name} on complex numbers")
@@ -1266,7 +1255,7 @@ def import_graph(
                 else:
                     attributes = {**_window(op), "reducer": kind}
                 build = functools.partial(_scatter_or_window, name, dtype, attributes)
-                if complex_numbers.is_complex(op.result):
+                if is_complex(op.result.type):
                     # Assignments and sums treat the two parts alike.
                     if kind not in ("set", "add"):
                         raise UnsupportedProgram(f"metal: {name} of complex numbers but a sum")
