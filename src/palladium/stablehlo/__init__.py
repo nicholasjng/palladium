@@ -52,7 +52,7 @@ __all__ = [
 
 
 # Python frames code generation may nest per StableHLO op: a convolution is
-# several nodes, and a node read through a hoist and a guard several calls.
+# several nodes, and a node read through a guard several calls.
 FRAMES_PER_OP = 32
 
 

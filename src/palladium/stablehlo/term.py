@@ -1,9 +1,8 @@
 """MSL operands of a generated kernel: coordinates and the values read at them.
 
-A `Term` carries its text together with what code generation asks of it: the
-variables it uses, which decide the scope it may be computed in; its value,
-when it is a constant index; and how tightly it binds, so it is parenthesized
-only where needed. Index arithmetic folds constants as it is built: a sum
+A `Term` carries its text together with what code generation asks of it: its
+value, when it is a constant index; and how tightly it binds, so it is
+parenthesized only where needed. Index arithmetic folds constants as it is built: a sum
 keeps its constant part apart, so `(c + 1) + 2` and `(c + 2) + 1` are both
 `c + 3`, and values read at them are generated once.
 """
@@ -23,7 +22,7 @@ _WRAP = 1 << 32  # indices are uint
 class Term:
     """An MSL expression. Equal terms have equal text.
 
-    `names` are the variables it uses. `value` is set for a constant index.
+    `value` is set for a constant index.
     `simple` terms are a name or a literal, which stand for themselves; the
     others are worth a variable when used more than once. A term built as a
     sum with a constant is `base` plus `offset`, modulo 2^32 like the uint
@@ -31,7 +30,6 @@ class Term:
     """
 
     text: str
-    names: frozenset[str] = frozenset()
     value: int | None = None
     simple: bool = True
     binding: int = _OPERAND
@@ -40,7 +38,7 @@ class Term:
 
     @classmethod
     def name(cls, name: str) -> Term:
-        return cls(name, frozenset((name,)))
+        return cls(name)
 
     @classmethod
     def constant(cls, value: int) -> Term:
@@ -48,10 +46,9 @@ class Term:
         return cls(f"{value}u", value=value)
 
     @classmethod
-    def call(cls, text: str, *arguments: Term) -> Term:
-        """`text`, an expression that is one operand, using `arguments`."""
-        names = frozenset().union(*(a.names for a in arguments))
-        return cls(text, names, simple=False)
+    def call(cls, text: str) -> Term:
+        """`text`, an expression that is one operand."""
+        return cls(text, simple=False)
 
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Term) and self.text == other.text
@@ -66,9 +63,9 @@ class Term:
     def _bound(self, binding: int) -> str:
         return self.text if self.binding <= binding else f"({self.text})"
 
-    def _combined(self, text: str, other: Term | None, binding: int) -> Term:
-        names = self.names | other.names if other else self.names
-        return Term(text, names, simple=False, binding=binding)
+    @staticmethod
+    def _combined(text: str, binding: int) -> Term:
+        return Term(text, simple=False, binding=binding)
 
     def _parts(self) -> tuple[Term, int]:
         """The term as a term without a constant part, plus a constant."""
@@ -82,7 +79,7 @@ class Term:
         # The upper half of the range is a subtraction, as it was written.
         sign, amount = ("+", offset) if offset < _WRAP // 2 else ("-", _WRAP - offset)
         text = f"{self._bound(_SUM)} {sign} {amount}u"
-        return Term(text, self.names, simple=False, binding=_SUM, base=self, offset=offset)
+        return Term(text, simple=False, binding=_SUM, base=self, offset=offset)
 
     def __add__(self, other: Term | int) -> Term:
         if isinstance(other, int):
@@ -94,9 +91,7 @@ class Term:
         if right.value is not None:
             return base._shifted(offset + right.value)
         other_base, other_offset = right._parts()
-        combined = base._combined(
-            f"{base._bound(_SUM)} + {other_base._bound(_SUM)}", other_base, _SUM
-        )
+        combined = base._combined(f"{base._bound(_SUM)} + {other_base._bound(_SUM)}", _SUM)
         return combined._shifted(offset + other_offset)
 
     def __sub__(self, other: Term | int) -> Term:
@@ -107,14 +102,12 @@ class Term:
         if other.value == 0:
             return self
         if self.value is not None:
-            return self._combined(f"{self._bound(_SUM)} - {other._bound(_PRODUCT)}", other, _SUM)
+            return self._combined(f"{self._bound(_SUM)} - {other._bound(_PRODUCT)}", _SUM)
         base, offset = self._parts()
         if other.value is not None:
             return base._shifted(offset - other.value)
         other_base, other_offset = other._parts()
-        combined = base._combined(
-            f"{base._bound(_SUM)} - {other_base._bound(_PRODUCT)}", other_base, _SUM
-        )
+        combined = base._combined(f"{base._bound(_SUM)} - {other_base._bound(_PRODUCT)}", _SUM)
         return combined._shifted(offset - other_offset)
 
     def __rsub__(self, other: int) -> Term:
@@ -127,7 +120,7 @@ class Term:
             return self
         if self.base is not None:
             return (self.base * factor)._shifted(self.offset * factor)
-        return self._combined(f"{self._bound(_PRODUCT)} * {factor}u", None, _PRODUCT)
+        return self._combined(f"{self._bound(_PRODUCT)} * {factor}u", _PRODUCT)
 
     def __floordiv__(self, divisor: int) -> Term:
         # A zero divisor comes from an empty shape, whose kernel runs no thread.
@@ -137,14 +130,14 @@ class Term:
             return Term.constant(self.value // divisor)
         if divisor == 1:
             return self
-        return self._combined(f"{self._bound(_PRODUCT)} / {divisor}u", None, _PRODUCT)
+        return self._combined(f"{self._bound(_PRODUCT)} / {divisor}u", _PRODUCT)
 
     def __mod__(self, modulus: int) -> Term:
         if modulus in (0, 1):
             return ZERO
         if self.value is not None:
             return Term.constant(self.value % modulus)
-        return self._combined(f"{self._bound(_PRODUCT)} % {modulus}u", None, _PRODUCT)
+        return self._combined(f"{self._bound(_PRODUCT)} % {modulus}u", _PRODUCT)
 
 
 ZERO = Term.constant(0)
