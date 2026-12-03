@@ -3,8 +3,8 @@
 Run with ``uv run mew run --random-interleaving benchmarks/bench_row_programs.py``.
 
 The kernels are plain Pallas with ``CompilerParams(program="threadgroup")``,
-checked against NumPy before timing resident buffers. Rows up to 256 columns
-use one SIMD group per row; wider rows a whole threadgroup. Each row sets a
+checked against NumPy before timing resident buffers. A row uses
+the whole threadgroup. Each row sets a
 ``gbps`` counter: one read and one write of the input size per GPU second,
 to compare with ``bench_roofline.py``'s copy bandwidth.
 """

@@ -138,7 +138,7 @@ def test_repeated_jit_bodies_keep_their_own_operands(metal_device, rng):
 
 
 @pytest.mark.parametrize("op", [jnp.max, jnp.min])
-@pytest.mark.parametrize("columns", [64, 1000])  # one SIMD group per row, the whole group
+@pytest.mark.parametrize("columns", [64, 1000])  # one SIMD group, several
 @pytest.mark.parametrize("mode", [palladium.MathMode.SAFE, palladium.MathMode.RELAXED])
 def test_row_extrema_keep_nan_and_signed_zero(metal_device, rng, op, columns, mode):
     """Metal's SIMD extrema ignore NaNs and leave zero ties open; the lanes' and

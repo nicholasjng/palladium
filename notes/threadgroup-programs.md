@@ -3,8 +3,8 @@
 Built: `CompilerParams(program="threadgroup")` lowers row programs
 (`src/palladium/emit/threadgroup.py`): 1D grids of `(rows, columns)` blocks,
 elementwise operations, broadcasts, and sum, max or min over the columns.
-Narrow rows (up to 256 columns) get one SIMD group each; wider rows the whole
-threadgroup, up to 1024 threads. Like every cooperative kernel, it declares
+A row gets the whole threadgroup, about four columns per thread, up to 1024
+threads. Like every cooperative kernel, it declares
 its width with a `// palladium: threadgroup width N` line. Each block is read
 into registers once per row. Softmax and layer norm run at 91 GB/s on an M2 (98% of copy
 bandwidth, within 2% of MLX); `tests/runtime/test_row_programs.py`.
