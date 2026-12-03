@@ -357,10 +357,9 @@ scatter or a kernel dispatch goes straight into its bank. Invariant carries
 keep their slots, and body temporaries are reused between iterations.
 An induction variable (an integer scalar carry with a constant start and
 step) gives the trip count and is otherwise a carry like any other, advanced
-by a one-thread launch per iteration. A
-carry updated only by a `dynamic_update_slice` of itself, and read nowhere
-else in the body, lives in one buffer per execution, each iteration writing
-just its update: this covers `lax.scan` outputs. A graph may replay at most
+by a one-thread launch per iteration. A carry updated by a
+`dynamic_update_slice`, as `lax.scan` outputs are, is rewritten whole into
+its bank in every iteration. A graph may replay at most
 100,000 launches.
 
 **Dynamic loops.** A `while` that is not provably counted keeps its
