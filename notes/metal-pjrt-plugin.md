@@ -39,7 +39,7 @@ Works:
   the runtime see floats and only parameter and output slots carry the
   complex type. Sums and structural ops (reshape, transpose, slices, pad,
   gather, scatter, select, loops and conditionals) apply to both parts;
-  products, quotients, `abs`, `exp`, `expm1`, `log`, `log1p`, `sqrt`,
+  products, quotients, `abs`, `exp`, `exp2`, `expm1`, `log`, `log1p`, `sqrt`,
   `rsqrt`, `sin`, `cos`, `tan`, `tanh`, the logistic function, `sign`,
   powers, equality, ranges, products as reductions, and `dot_general` and
   `convolution` (four real ones each) are written out in real arithmetic.
