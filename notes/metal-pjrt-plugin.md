@@ -312,8 +312,9 @@ tag>` also resolves offsets with `nm -n`.
 **Reductions.** Dependencies are scheduled before consumers, and a
 reduction is computed once however often it is read. Producers fuse into
 the reads inside the reduction loop. Kernels use 128 threads per output,
-SIMD collectives and four threadgroup partials, whatever the number of
-reduced elements. The reducer region must be exactly one binary
+SIMD collectives and four threadgroup partials; with fewer than 128 outputs
+and more than 4,096 reduced elements, independent 4,096-element chunks feed
+a second reduction launch. The reducer region must be exactly one binary
 add, max, min, and or or. Half and bfloat accumulate in float32. Reduction
 launches use SAFE math; min and max propagate NaNs and resolve signed-zero
 ties around Metal's SIMD collectives. The initializer is combined once in

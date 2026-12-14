@@ -869,8 +869,8 @@ class Kernel:
         )
 
 
-def reduction_source(kernel: Kernel, node: Op, output: Node, name: str) -> str:
-    """A reduction with 128 threads per output element."""
+def reduction_source(kernel: Kernel, node: Op, output: Node, name: str, chunks: int = 1) -> str:
+    """128 threads per output; large reductions can write independent partials."""
     x, init = node.operands
     if node.dtype in (np.int64, np.uint64):
         raise UnsupportedProgram("metal: stablehlo.reduce on 64-bit integers is not supported")
@@ -920,9 +920,11 @@ def reduction_source(kernel: Kernel, node: Op, output: Node, name: str) -> str:
 
     kernel.lines.insert(0, "uint i = g / 128u;")
     kernel.lines += [f"{acc_type} acc = {identity};", "uint t = g % 128u;"]
+    start = f"{kernel.coords[-1]} * 4096u + t" if chunks > 1 else "t"
+    end = f"min(({kernel.coords[-1]} + 1u) * 4096u, {size}u)" if chunks > 1 else f"{size}u"
     # Zero-sized inputs have no read at all (nor zero divisors in coordinates).
     if size:
-        kernel.lines.append(f"for (uint r = t; r < {size}u; r += 128u) {{")
+        kernel.lines.append(f"for (uint r = {start}; r < {end}; r += 128u) {{")
         red_coords = iter(delinear(Term.name("r"), reduced_shape))
         out_coords = iter(kernel.coords)
         coords = tuple(
@@ -939,8 +941,9 @@ def reduction_source(kernel: Kernel, node: Op, output: Node, name: str) -> str:
         f"acc = t < 4u ? partial[t] : {identity};",
     ]
     kernel.lines += collective() + ["if (t == 0u) {"]
-    initial = kernel.value(init, ())
-    kernel.lines.append(f"acc = {combine('acc', f'{acc_type}({initial})')};")
+    if chunks == 1:
+        initial = kernel.value(init, ())
+        kernel.lines.append(f"acc = {combine('acc', f'{acc_type}({initial})')};")
     kernel.lines += [f"o0[i] = {ctype_of(output.dtype)}(acc);", "}", "}"]
     return kernel.render([output], name, [], index="g")
 
