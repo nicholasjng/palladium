@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import functools
 import math
@@ -1324,3 +1325,29 @@ def import_graph(
     parameters = [Parameter(*tensor_type(v)) for v in block.arguments]
     results = walk(block, list(parameters))
     return main, parameters, results, effects[0], ops
+
+
+def in_place_carries(loop: While) -> dict[int, Op]:
+    """Carries updated only by a dynamic_update_slice of themselves.
+
+    Such a carry can live in one buffer for the whole loop: each iteration
+    writes just the update. Safe only if nothing else in the body reads the
+    old carry or the updated value, so no read can observe a partial write.
+    """
+    uses = collections.Counter(
+        dependency for node in reachable(loop.results) for dependency in dependencies(node)
+    )
+    uses.update(result for result in loop.results)
+    carries = {}
+    for k, result in enumerate(loop.results):
+        parameter = loop.parameters[k]
+        if (
+            isinstance(result, Op)
+            and result.name == "dynamic_update_slice"
+            and result.operands[0] is parameter
+            and uses[result] == 1
+            and uses[parameter] == 1
+            and math.prod(result.operands[1].shape)
+        ):
+            carries[k] = result
+    return carries
