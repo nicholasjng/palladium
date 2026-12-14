@@ -202,20 +202,20 @@ def test_zero_trip_loop_returns_initial_value():
     ],
 )
 def test_unproven_loop_reads_its_condition_on_the_host(fn):
-    """A loop that does not provably count to a constant reads its condition
-    before every iteration. The body is laid out twice, into a second bank and
-    back, each behind a branch out; a jump returns to the first condition."""
+    """A loop that does not provably count to a constant runs 1, 1, 2 and 4
+    iterations, then 8 at a time, with a branch out after each group. An
+    iteration is the condition, the body and a copy back that the condition
+    gates, so the iterations past the last change nothing."""
     program = _compile(fn, (4,))
     steps = program.steps
     branches = [k for k, step in enumerate(steps) if isinstance(step, Branch)]
-    first, second, jump = branches
-    assert [steps[k].slot is None for k in branches] == [False, False, True]
-    assert first + 1 + steps[first].skip == len(steps)
-    assert jump + 1 + steps[jump].skip < first  # back to the first condition
-    # Leaving after the first copy of the body moves the second bank back.
-    assert all(
-        step.function.startswith("copy_") for step in steps[second + 1 + steps[second].skip :]
-    )
+    *exits, jump = branches
+    assert [steps[k].slot is None for k in branches] == [False] * 5 + [True]
+    # Every exit lands after the loop, and the jump returns to the last group.
+    assert {k + 1 + steps[k].skip for k in exits} == {len(steps)}
+    assert jump + 1 + steps[jump].skip == exits[3] + 1
+    gated = [step for step in program.launches if step.function.startswith("copy_if_")]
+    assert len(gated) % 16 == 0 and all(step.slots[0] == steps[exits[0]].slot for step in gated)
 
 
 def test_counted_loops_stay_static_with_64_bit_counters():
