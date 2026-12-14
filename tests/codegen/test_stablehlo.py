@@ -150,9 +150,14 @@ def test_reductions_materialize_once_before_consumers():
     assert first.threadgroup == second.threadgroup == 128
 
 
-def test_full_reduction_is_one_launch_of_128_threads():
-    [launch] = _compile(lambda x: x.sum(), (10001,)).launches
-    assert launch.grid == 128
+def test_full_reduction_splits_into_partials():
+    program = _compile(lambda x: x.sum(), (10001,))
+    assert len(program.launches) == 2
+    first, second = program.launches
+    partial = first.slots[-1]
+    assert program.slots[partial].shape == (3,)
+    assert partial == second.slots[0]
+    assert first.grid == 3 * 128 and second.grid == 128
 
 
 def test_counted_loop_reuses_sources_and_bounded_storage():
