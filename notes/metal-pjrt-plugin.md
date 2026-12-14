@@ -365,9 +365,17 @@ its bank in every iteration. A graph may replay at most
 **Dynamic loops.** A `while` that is not provably counted keeps its
 condition as a program of its own. The carries start as copies in slots of
 their own, which hold the results in the end. Reading the condition costs a
-command buffer and a wait, once per iteration. The body is laid out twice,
-between the carries' slots and a second bank, each copy behind a read of the
-condition; leaving after the first copies the second bank back.
+command buffer and a wait, so a body made of launches alone runs several
+iterations between two reads: an iteration is the condition, the body into a
+second bank, and copies back that a kernel gates on the condition. Once the
+condition is false the carries stop changing, so it stays false, and the
+iterations past the last change nothing. Groups of 1, 1, 2 and 4 iterations
+end in a branch out of the loop, then groups of 8 repeat: a short loop
+wastes little, and a long one waits once in eight iterations. A body with
+host steps of its own (a callback, a nested dynamic loop) cannot run
+unobserved. It is laid out twice, between the carries' slots and the second
+bank, each copy behind a read of the condition. Induction variables and
+in-place carries are optimizations of counted loops only.
 
 **Host calls.** `palladium.host` registers lowering rules for `metal` that
 emit a `palladium_host` custom call naming a Python function by index: for
