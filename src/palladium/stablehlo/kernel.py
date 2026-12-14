@@ -70,10 +70,16 @@ def index_positions(
 class Scope:
     """Memoized values of the kernel body or of one guarded branch.
 
-    Values are generated in the innermost open scope and visible to the
-    scopes nested in it.
+    `names` are the variables the scope defines (temporaries and guarded
+    coordinates). `insert` is the index in `lines`, the list the branch chain
+    was emitted into, just before the chain: values hoisted out of this
+    branch go there.
     """
 
+    lines: list[str] = dataclasses.field(default_factory=list)
+    insert: int = -1
+    hoist: bool = True  # may values leave this branch?
+    names: set[str] = dataclasses.field(default_factory=set)
     values: dict[tuple[Node, Coords], Term] = dataclasses.field(default_factory=dict)
     # The flat index of a buffer read at coordinates a reshape produced.
     reshaped: dict[tuple[Coords, tuple[int, ...]], Term] = dataclasses.field(default_factory=dict)
@@ -103,6 +109,8 @@ class Kernel:
         self.helpers: dict[str, str] = {}
         self.buffers: dict[Node, int] = {}  # read nodes, bound in this order before the outputs
         self.scopes = [Scope()]  # the body, then open guarded branches
+        # Every open branch, including those a hoist in progress has set aside.
+        self.branches: list[Scope] = []
         self.next_value = 0
         # Expressions the coordinate variables stand for, so reads spelled
         # either way memoize together. A unit dimension's coordinate is zero.
@@ -132,11 +140,39 @@ class Kernel:
         """The scope of the kernel body, outside any guarded branch."""
         return self.scopes[0]
 
+    def _level(self, coords: Coords) -> int:
+        """The outermost open scope where a value at `coords` may be computed.
+
+        Coordinates that use none of a branch's own names are computed from
+        enclosing coordinates by index maps, which stay in bounds without the
+        branch's guard; such a value can be computed once before the chain.
+        """
+        if len(self.scopes) == 1:
+            return 0
+        used = frozenset().union(*(c.names for c in coords))
+        for depth in range(len(self.scopes) - 1, 0, -1):
+            scope = self.scopes[depth]
+            if not scope.hoist or used & scope.names:
+                return depth
+        return 0
+
     def value(self, node: Node, coords: Coords) -> Term:
         key = (node, coords)
         for scope in reversed(self.scopes):
             if (found := scope.values.get(key)) is not None:
                 return found
+        level = self._level(coords)
+        if level < len(self.scopes) - 1:
+            # Generate it as if at `level`, then insert before the branch chain.
+            inner, lines = self.scopes[level + 1 :], self.lines
+            self.scopes, self.lines = self.scopes[: level + 1], []
+            try:
+                result = self.value(node, coords)
+            finally:
+                hoisted, self.lines = self.lines, lines
+                self.scopes += inner
+            self._insert_before(inner[0], hoisted)
+            return result
         scope = self.scopes[-1]
         result = self._expression(node, coords)
         if not isinstance(result, Term):
@@ -152,57 +188,84 @@ class Kernel:
         scope.values[key] = result
         return result
 
+    def _insert_before(self, branch: Scope, lines: list[str]) -> None:
+        """Put `lines` just before the chain of `branch`.
+
+        The chain may be in another list than the current one: a value
+        generated for a hoist can itself hoist further out.
+        """
+        target, index = branch.lines, branch.insert
+        target[index:index] = lines
+        for scope in self.branches:
+            if scope.lines is target and scope.insert >= index:
+                scope.insert += len(lines)
+
     def _named_index(self, expr: Term) -> Term:
-        """A variable holding the index `expr`, defined once per scope, so values at
-        it memoize together."""
+        """A variable holding the index `expr`, defined once, as far out as
+        values at it may be computed, so they still hoist and memoize together."""
         if expr.simple:
             return expr
-        for scope in self.scopes:
+        level = self._level((expr,))
+        for scope in self.scopes[: level + 1]:
             if expr in scope.indices:
                 return scope.indices[expr]
-        name = self._variable("k")
-        self.scopes[-1].indices[expr] = name
-        self.lines.append(f"uint {name} = {expr.text};")
+        name = self._variable("k", self.scopes[level])
+        self.scopes[level].indices[expr] = name
+        line = f"uint {name} = {expr.text};"
+        if level == len(self.scopes) - 1:
+            self.lines.append(line)
+        else:
+            self._insert_before(self.scopes[level + 1], [line])
         return name
 
-    def _variable(self, prefix: str) -> Term:
+    def _variable(self, prefix: str, scope: Scope) -> Term:
+        """A new variable name, owned by `scope`."""
         name = f"{prefix}{self.next_value}"
         self.next_value += 1
+        scope.names.add(name)
         return Term.name(name)
 
     def temporary(self) -> Term:
-        return self._variable("v")
+        return self._variable("v", self.scopes[-1])
 
     def choose(
         self,
         dtype: np.dtype,
         branches: list[tuple[str, Node, Coords, Collection[int]]],
+        hoist: bool = True,
     ) -> Term:
         """Emit each branch's reads inside its guard; the final branch is unconditional.
 
         A branch is (condition, node, coordinates, guarded dimensions). Its
         coordinates in the guarded dimensions are in bounds only under the
-        guard: they become the branch's own names. The others index the node
-        within bounds anyway. Values are computed inside the branch that reads
-        them, so untaken branches stay unevaluated.
+        guard: they become the branch's own names, like its temporaries, so
+        values at them never escape to siblings. The others index the node
+        within bounds anyway. With `hoist`, a value that uses no branch name
+        is computed once before the chain instead of in every branch. Without
+        it (`case`), branches stay lazy.
         """
         result = self.temporary()
         self.lines.append(f"{ctype_of(dtype)} {result};")
+        insert = len(self.lines)
         for k, (condition, node, coords, guarded) in enumerate(branches):
             last = k == len(branches) - 1
             prefix = "" if k == 0 else "else "
             self.lines.append(prefix + ("{" if last else f"if ({condition}) {{"))
-            self.scopes.append(Scope())
+            scope = Scope(self.lines, insert, hoist)
+            self.scopes.append(scope)
+            self.branches.append(scope)
             try:
                 bound = list(coords)
                 for j in guarded:
                     if coords[j].value is None:
-                        bound[j] = self._variable("k")
+                        bound[j] = self._variable("k", scope)
                         self.lines.append(f"uint {bound[j]} = {coords[j].text};")
                 value = self.value(node, tuple(bound))
                 self.lines.append(f"{result} = {value};")
             finally:
                 self.scopes.pop()
+                self.branches.pop()
+            insert = scope.insert
             self.lines.append("}")
         return result
 
@@ -215,7 +278,7 @@ class Kernel:
             ctype = accumulator(ctype_of(start.dtype))
             value = self.value(start, ())
             clamped = f"uint(clamp({ctype}({value}), {ctype}(0), {ctype}({limit})))"
-            offsets.append(Term.call(clamped))
+            offsets.append(Term.call(clamped, value))
         return tuple(offsets)
 
     def _flat(self, coords: Coords, shape: tuple[int, ...]) -> Term:
@@ -260,7 +323,7 @@ class Kernel:
                     itype = accumulator(ctype_of(indices.dtype))  # the limit may not fit 8 bits
                     limit = x.shape[dim] - a["sizes"][dim]
                     clamped = f"uint(clamp({itype}({start}), {itype}(0), {itype}({limit})))"
-                    inner[dim] = Term.call(clamped)
+                    inner[dim] = Term.call(clamped, start)
                 for dim, index_dim in zip(a["batch"], a["index_batch"], strict=True):
                     inner[dim] = index_coords[index_dim]
                 window_dims = [
@@ -305,12 +368,14 @@ class Kernel:
                 selector = self.value(index, ())
                 # StableHLO sends any out-of-range index to the last branch.
                 # JAX switch inserts its own clamp before this operation.
+                # Untaken branches stay unevaluated: no hoisting across them.
                 return self.choose(
                     node.dtype,
                     [
                         (f"{selector} == {k}", branch, coords, ())
                         for k, branch in enumerate(branches)
                     ],
+                    hoist=False,
                 )
             case "concatenate":
                 dim, offset, branches = a["dim"], 0, []
@@ -343,7 +408,7 @@ class Kernel:
                         f"{shifted} / {step} < {n}",
                         f"{shifted} % {step} == 0",
                     ]
-                    inner.append(Term.call(f"uint({shifted} / {step})"))
+                    inner.append(Term.call(f"uint({shifted} / {step})", c))
                 return self.choose(
                     node.dtype,
                     [
@@ -547,7 +612,7 @@ class Kernel:
                 conditions.append(f"{q} % {step} == 0")
                 element = f"({q} / {step})"
             conditions.append(f"{element} < {n}")
-            inner[d] = Term.call(f"uint(clamp({element}, 0, {n - 1}))")
+            inner[d] = Term.call(f"uint(clamp({element}, 0, {n - 1}))", q)
         return " && ".join(conditions) or "true", self.value(x, tuple(inner))
 
     def _conv_patches(self, node: Op, coords: Coords) -> str:
@@ -628,10 +693,13 @@ class Kernel:
         acc_type = ctype if general else accumulator(ctype)
         acc = self.temporary()
         self.lines.append(f"{acc_type} {acc} = {acc_type}({seed});")
-        scope = Scope()
-        r = self._variable("r")
+        # A body's values are scalars without coordinates, which would look
+        # loop-invariant: nothing leaves a loop that binds one.
+        scope = Scope(self.lines, len(self.lines), hoist=not general)
+        r = self._variable("r", scope)
         self.lines.append(f"for (uint {r} = {start}; {r} < {end}; ++{r}) {{")
         self.scopes.append(scope)
+        self.branches.append(scope)
         try:
             value = element(r)
             if isinstance(reducer, Reducer):
@@ -646,6 +714,7 @@ class Kernel:
             self.lines.append(f"{acc} = {combined};")
         finally:
             self.scopes.pop()
+            self.branches.pop()
         self.lines.append("}")
         return f"{ctype}({acc})"
 
@@ -837,7 +906,7 @@ class Kernel:
                 for k, d in enumerate(moving)
             )
             inner = tuple(
-                Term.call(f"uint(clamp({starts[d]}, 0, {source.shape[d] - 1}))")
+                Term.call(f"uint(clamp({starts[d]}, 0, {source.shape[d] - 1}))", starts[d])
                 if d in starts
                 else c
                 for d, c in enumerate(coords)
