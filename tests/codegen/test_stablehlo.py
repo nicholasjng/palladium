@@ -375,6 +375,19 @@ def test_argmax_uses_one_variadic_reduction():
     assert len(launch.slots) == 3  # input, value result, index result
 
 
+def test_concatenate_siblings_share_values_independent_of_the_guarded_dimension():
+    """A value both operands need is computed once, before the branch chain."""
+
+    def fn(x):
+        shared = x * 3 + 1
+        return jnp.concatenate([shared[:, None], (shared * 2)[:, None]], 1)
+
+    [launch] = _compile(fn, (5,)).launches
+    body = launch.source.split("{", 1)[1]
+    assert body.count("* 3.0f") == 1, body
+    assert body.index("* 3.0f") < body.index("if ("), body
+
+
 def test_cond_branches_stay_lazy():
     """Selection evaluates only the taken branch: nothing moves before it."""
     [launch] = _compile(
@@ -397,17 +410,15 @@ def test_pad_reads_stay_inside_their_guard():
     assert body.index("if (") < body.index("b0["), body
 
 
-def test_rk4_simulation_kernel_computes_each_value_once_per_branch():
-    """The SBI trajectory's loop body: a component of a stacked RK4 stage computes each
-    value it reads once."""
+def test_rk4_simulation_kernel_computes_each_value_once():
+    """The SBI trajectory's loop body: stacked RK4 stages share their components."""
     from training_steps import sbi_trajectory  # examples/ is on the path (conftest)
 
     program = _compile(sbi_trajectory, (512, 4))
     source = max((launch.source for launch in program.launches), key=len)
-    # The StableHLO body has 46 arithmetic ops; each of the four components
-    # of a stacked stage is a branch that computes what it reads.
-    assert len(re.findall(r"\n\s+float v\d+ =", source)) <= 240, source
-    assert len(re.findall(r"\bb\d+\[", source)) <= 48, source
+    # The StableHLO body has 46 arithmetic ops.
+    assert len(re.findall(r"\n\s+float v\d+ =", source)) <= 80, source
+    assert len(re.findall(r"\bb\d+\[", source)) <= 10, source
 
 
 def _double_and_sum(x_ref, y_ref, o_ref, p_ref):
@@ -583,6 +594,22 @@ def test_elementwise_kernels_keep_nans():
     assert "isnan" not in launch.source
 
 
+def test_values_hoist_out_of_nested_branches_to_their_own_level():
+    """A value hoisted out of an inner branch can read one that hoists further:
+    each is declared in the block it is memoized for, here the kernel body for
+    the scalar, which a sibling of the outer branch reads too."""
+
+    def fn(v, s, b, c):
+        row = jnp.broadcast_to((v * s)[:, None], b.shape)  # depends on the outer branch only
+        return jnp.concatenate([jnp.concatenate([row, b], 1), c * s], 0)
+
+    [launch] = _compile(fn, (4,), (), (4, 3), (2, 6)).launches
+    body = launch.source.split("{", 1)[1]
+    [scalar] = re.findall(r"float (v\d+) = b1\[0u\];", body)
+    assert body.index(f"float {scalar}") < body.index("if (")
+    assert body.count(scalar) == 3  # declared once, used in both outer branches
+
+
 def test_deep_programs_compile():
     """Neither a long fusion nor a long chain of launches is bounded by
     Python's default recursion limit."""
@@ -668,16 +695,16 @@ def test_narrow_integers_compute_in_32_bits_and_wrap():
     assert pack.slots[-1] == update.slots[-1] == unpack.slots[0]
 
 
-def test_index_terms_fold_constants():
+def test_index_terms_fold_constants_and_know_their_names():
     i, k = Term.name("i"), Term.name("k")
     assert (i * 1 + 0) is i and (i - 0) is i and (i // 1) is i
     assert (Term.constant(7) // 2 % 3).value == 0
     assert (Term.constant(2) - 5).value == 2**32 - 3  # unsigned, as in the kernel
     assert (i % 1).value == 0 and (i * 0).value == 0
     term = (i // 6 + k) * 2
-    assert term.value is None and not term.simple
+    assert term.value is None and term.names == {"i", "k"} and not term.simple
     assert i.simple and Term.constant(3).simple
-    assert not Term.call("uint(clamp(int(v3), 0, 4))").simple
+    assert Term.call("uint(clamp(int(v3), 0, 4))", Term.name("v3")).names == {"v3"}
 
 
 def test_index_terms_parenthesize_only_where_binding_requires():
