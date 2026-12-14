@@ -174,7 +174,20 @@ def test_counted_loop_reuses_sources_and_bounded_storage():
     assert len({launch.source for launch in long.launches}) == 3
 
 
-def test_updated_carry_is_rewritten_into_a_fresh_bank():
+def test_scan_outputs_update_in_place_with_one_launch_per_iteration():
+    """Stacking ys writes one row per iteration, never the whole trajectory."""
+    program = _compile(
+        lambda x: lax.scan(lambda c, _: (c * 0.5 + 1, c), x, None, length=50), (3, 4)
+    )
+    trajectory = [k for k, s in enumerate(program.slots) if s.shape == (50, 3, 4)]
+    body = [launch for launch in program.launches if launch.grid == 12]
+    assert len(body) == 50, [launch.grid for launch in program.launches]
+    assert all(launch.grid <= 50 * 12 for launch in program.launches)
+    # Every iteration writes the same trajectory buffer.
+    assert len({s for launch in body for s in launch.slots if s in trajectory}) == 1
+
+
+def test_carry_read_besides_its_update_is_not_updated_in_place():
     def body(i, t):
         previous = lax.dynamic_slice(t, (i - 1, 0), (1, 4))
         return lax.dynamic_update_slice(t, previous * 2 + 1, (i, 0))

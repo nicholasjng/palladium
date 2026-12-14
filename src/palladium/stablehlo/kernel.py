@@ -1178,9 +1178,22 @@ def sort_pass_source(
     return kernel.render(list(outputs), name, stores)
 
 
-def fused_stores(kernel: Kernel, nodes: Sequence[Node]) -> list[str]:
-    """The statement storing each node into its output at the thread's flat index."""
-    return [
-        f"o{output}[i] = {kernel.value(node, kernel.coords_of(node.shape))};"
-        for output, node in enumerate(nodes)
-    ]
+def fused_stores(kernel: Kernel, items: Sequence[Node | tuple[Op, Node]]) -> list[str]:
+    """The statement storing each item into its output, in order.
+
+    A node is stored at the thread's flat index. An (update, target) pair is
+    a dynamic_update_slice written in place: only its update, at its offset.
+    """
+    stores = []
+    for output, item in enumerate(items):
+        if isinstance(item, Node):
+            coords = kernel.coords_of(item.shape)
+            stores.append(f"o{output}[i] = {kernel.value(item, coords)};")
+            continue
+        x, value, *starts = item[0].operands
+        limits = tuple(n - s for n, s in zip(x.shape, value.shape, strict=True))
+        offsets = kernel.offsets(starts, limits)
+        coords = kernel.coords_of(value.shape)
+        flat = linear(tuple(c + s for c, s in zip(coords, offsets, strict=True)), x.shape)
+        stores.append(f"o{output}[{flat.text}] = {kernel.value(value, coords)};")
+    return stores

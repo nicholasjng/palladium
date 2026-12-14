@@ -36,6 +36,7 @@ from palladium.stablehlo.graph import (
     dependencies,
     dot_dimensions,
     guard_flag,
+    in_place_carries,
     is_short,
     is_stored,
     owns_slot,
@@ -156,18 +157,18 @@ def permuted(value: Node, perm: tuple[int, ...], dtype: np.dtype) -> Node:
     return value
 
 
-def loop_body(loop: While) -> Program:
+def loop_body(loop: While, in_place: dict[int, Op]) -> Program:
     """The program of one iteration, from the loop's parameters to its carries.
 
     Every changing carry gets an output slot of its own, even swaps and
     constants, so two banks of outputs are safe for permutations with any
-    cycle length. Only invariants alias a parameter. A
+    cycle length. Only invariants and in-place carries alias a parameter. A
     carry computed by launches of its own already has such a slot and needs
     no copy into another.
     """
     results: list[Node] = []
     for k, result in enumerate(loop.results):
-        if result is loop.parameters[k]:
+        if result is loop.parameters[k] or k in in_place:
             results.append(loop.parameters[k])
         elif owns_slot(result) and (loop.trips is not None or result not in results):
             results.append(result)
@@ -175,7 +176,8 @@ def loop_body(loop: While) -> Program:
             # A dynamic loop writes each carry back to one place, so there
             # two carries with one value need a slot each.
             results.append(copy_of(result))
-    return compile_graph(loop.parameters, results, loop.effects)
+    updates = [(update, loop.parameters[k]) for k, update in in_place.items()]
+    return compile_graph(loop.parameters, results, updates, loop.effects)
 
 
 def rebound(launch: Step, bindings: dict[int, int]) -> Step:
@@ -191,14 +193,17 @@ def rebound(launch: Step, bindings: dict[int, int]) -> Step:
 def compile_graph(
     parameters: list[Parameter],
     results: list[Node],
+    updates: Sequence[tuple[Op, Parameter]] = (),
     effects: Sequence[Host | While] = (),
 ) -> Program:
     """Slots and steps computing `results` from `parameters`.
 
+    Each of `updates` is a dynamic_update_slice whose operand is the paired
+    parameter: its update is written into that parameter's buffer in place.
     `effects` are the host calls, and the loops holding some, that run even
     if no result depends on them, in order.
     """
-    return Scheduler(parameters).compile(results, effects)
+    return Scheduler(parameters).compile(results, updates, effects)
 
 
 def copy_source(dtype: np.dtype, gated: bool = False) -> tuple[str, str]:
@@ -495,8 +500,15 @@ class Scheduler:
             return self.schedule_dynamic_loop(loop)
         if not loop.trips:
             return [self.materialize(n) for n in loop.inputs[:count]]
-        current = [self.materialize(node) for node in loop.inputs]
-        body = loop_body(loop)
+        in_place = in_place_carries(loop)
+        current = []
+        for k, node in enumerate(loop.inputs):
+            if k in in_place:
+                # One buffer per execution, initialized once, updated in place.
+                current.append(self.materialize(copy_of(node)))
+            else:
+                current.append(self.materialize(node))
+        body = loop_body(loop, in_place)
         if len(self.launches) + loop.trips * len(body.steps) > 100_000:
             raise UnsupportedProgram(
                 "metal: stablehlo.while exceeds the 100000-launch replay limit"
@@ -519,7 +531,7 @@ class Scheduler:
         per iteration: `alternate`.
         """
         count = len(loop.results)
-        body = loop_body(loop)
+        body = loop_body(loop, {})
         condition = compile_graph(loop.parameters, [loop.condition])
         changing = [k for k in range(count) if body.outputs[k] != k]
         home = {
@@ -889,10 +901,13 @@ class Scheduler:
     def compile(
         self,
         results: list[Node],
+        updates: Sequence[tuple[Op, Parameter]] = (),
         effects: Sequence[Host | While] = (),
     ) -> Program:
-        """The program computing `results`.
+        """The program computing `results`, with each update written in place.
 
+        Each of `updates` is a dynamic_update_slice whose operand is the paired
+        parameter: only the update is written, into that parameter's buffer.
         `effects` run first, in order, whether or not a result depends on them.
         """
         roots = [*results, *(x for effect in effects for x in effect.inputs)]
@@ -906,10 +921,13 @@ class Scheduler:
                 self.schedule_loop(effect)
         for node in results:
             self.schedule(node)
-        self.fuse_outputs(results)
+        for update, _ in updates:
+            for operand in update.operands[1:]:
+                self.schedule(operand)
+        self.fuse_outputs(results, updates)
         return Program(self.slots, self.launches, [self.slot_of[n] for n in results])
 
-    def fuse_outputs(self, results: list[Node]) -> None:
+    def fuse_outputs(self, results: list[Node], updates: Sequence[tuple[Op, Parameter]]) -> None:
         """Launch the kernels storing the results that no launch has computed.
 
         One kernel per element count: outputs of different shapes but equal
@@ -925,28 +943,33 @@ class Scheduler:
                 continue
             self.fresh(node)
             computed.setdefault(math.prod(node.shape), []).append(node)
-        for size, nodes in computed.items():
-            shape = nodes[0].shape
-            kernels = [self.fuse(shape, nodes)]
-            if len(kernels[0][0].buffers) + len(nodes) > MAX_BUFFERS:
-                kernels = [self.fuse(shape, group) for group in self.bins(shape, nodes)]
+        in_place: dict[int, list[tuple[Op, Parameter]]] = {}
+        for update, target in updates:
+            in_place.setdefault(math.prod(update.operands[1].shape), []).append((update, target))
+
+        for size in [*computed, *(s for s in in_place if s not in computed)]:
+            nodes = computed.get(size, [])
+            shape = nodes[0].shape if nodes else in_place[size][0][0].operands[1].shape
+            items = [*nodes, *in_place.get(size, [])]
+            kernels = [self.fuse(shape, items)]
+            if len(kernels[0][0].buffers) + len(items) > MAX_BUFFERS:
+                kernels = [self.fuse(shape, group) for group in self.bins(shape, items)]
             for kernel, stores, targets in kernels:
                 source = kernel.render(targets, "fused", stores)
                 self.launch(kernel, source, "fused", targets, size=size)
 
-    def fuse(
-        self, shape: tuple[int, ...], nodes: list[Node]
-    ) -> tuple[Kernel, list[str], list[Node]]:
-        """One kernel storing each of `nodes`."""
+    def fuse(self, shape: tuple[int, ...], items: list) -> tuple[Kernel, list[str], list[Node]]:
+        """One kernel storing each item: a node, or an (update, target) pair."""
         kernel = self.new_kernel(shape)
-        return kernel, fused_stores(kernel, nodes), nodes
+        targets = [item if isinstance(item, Node) else item[1] for item in items]
+        return kernel, fused_stores(kernel, items), targets
 
-    def bins(self, shape: tuple[int, ...], items: list[Node]) -> list[list[Node]]:
-        """Nodes in groups whose kernels bind at most MAX_BUFFERS buffers."""
-        groups: list[list[Node]] = []
+    def bins(self, shape: tuple[int, ...], items: list) -> list[list]:
+        """Items in groups whose kernels bind at most MAX_BUFFERS buffers."""
+        groups: list[list] = []
         bound: set[Node] = set()
         for item in items:
-            self.shrink(item)
+            self.shrink(item if isinstance(item, Node) else item[0].operands[1])
             needed = set(self.fuse(shape, [item])[0].buffers)
             if not groups or len(bound | needed) + len(groups[-1]) + 1 > MAX_BUFFERS:
                 groups.append([])
