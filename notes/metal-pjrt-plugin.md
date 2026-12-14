@@ -355,9 +355,8 @@ permutations are materialized, so outputs cannot overwrite inputs the
 iteration still needs. A carry written by a GEMM, a long reduction, a
 scatter or a kernel dispatch goes straight into its bank. Invariant carries
 keep their slots, and body temporaries are reused between iterations.
-An induction variable (an integer scalar carry with a constant start and
-step) gives the trip count and is otherwise a carry like any other, advanced
-by a one-thread launch per iteration. A
+Induction variables (integer scalar carries with a constant start and step)
+bind one constant array per variable at a byte offset per iteration. A
 carry updated only by a `dynamic_update_slice` of itself, and read nowhere
 else in the body, lives in one buffer per execution, each iteration writing
 just its update: this covers `lax.scan` outputs. A graph may replay at most

@@ -28,6 +28,7 @@ from palladium.stablehlo.schedule import (
     Product,
     Scheduler,
     compile_graph,
+    induction_values,
     rebound,
 )
 from palladium.stablehlo.term import Term, delinear, linear
@@ -168,10 +169,22 @@ def test_counted_loop_reuses_sources_and_bounded_storage():
 
     short, long = compile_scan(3), compile_scan(200)
     assert len(short.slots) == len(long.slots)
-    # Two launches per iteration, the carry and the counter, after one that
-    # initializes the counter.
-    assert len(short.launches) == 7 and len(long.launches) == 401
-    assert len({launch.source for launch in long.launches}) == 3
+    # One launch per iteration: the counter is a constant, not a kernel.
+    assert len(short.launches) == 3 and len(long.launches) == 200
+    assert len({launch.source for launch in long.launches}) == 1
+    # The result alternates output banks according to parity.
+    assert short.outputs != long.outputs
+
+
+def test_loop_counter_binds_one_constant_array_at_offsets():
+    def loop(x):
+        return lax.while_loop(lambda s: s[0] < 7, lambda s: (s[0] + 1, s[1] + s[0]), (3, x))[1]
+
+    program = _compile(loop, (4,))
+    [array] = [k for k, s in enumerate(program.slots) if s.kind == "constant" and s.shape == (4,)]
+    assert np.frombuffer(program.slots[array].data, np.int32).tolist() == [3, 4, 5, 6]
+    offsets = [launch.offsets[launch.slots.index(array)] for launch in program.launches]
+    assert offsets == [0, 4, 8, 12]
 
 
 def test_scan_outputs_update_in_place_with_one_launch_per_iteration():
@@ -193,8 +206,9 @@ def test_carry_read_besides_its_update_is_not_updated_in_place():
         return lax.dynamic_update_slice(t, previous * 2 + 1, (i, 0))
 
     program = _compile(lambda t: lax.fori_loop(1, 6, body, t), (6, 4))
-    # Each iteration rewrites the whole carry into a fresh bank.
-    assert [launch.grid for launch in program.launches if launch.grid > 1] == [24] * 5
+    # Each iteration rewrites the whole carry into a fresh bank. fori_loop's
+    # own index is an induction variable too: no per-iteration scalar kernel.
+    assert [launch.grid for launch in program.launches] == [24] * 5
 
 
 def test_zero_trip_loop_returns_initial_value():
@@ -632,13 +646,11 @@ def test_loop_carries_with_their_own_buffer_are_not_copied():
     """A carry computed by a product is written by the product, without a
     launch copying it into the loop's output buffer."""
     program = _compile(lambda w, x: lax.fori_loop(0, 10, lambda i, h: h @ w, x), (64, 64), (64, 64))
-    products = [launch for launch in program.launches if launch.function == "gemm"]
-    assert len(products) == 10
-    assert all(launch.grid == 1 for launch in program.launches if launch not in products)
+    assert [launch.function for launch in program.launches] == ["gemm"] * 10
     # Iterations alternate between two output buffers; none writes its input.
-    outputs = [launch.slots[2] for launch in products]
+    outputs = [launch.slots[2] for launch in program.launches]
     assert outputs == outputs[:2] * 5 and outputs[0] != outputs[1]
-    assert all(launch.slots[0] != launch.slots[2] for launch in products)
+    assert all(launch.slots[0] != launch.slots[2] for launch in program.launches)
     assert program.outputs == [outputs[-1]]
 
 
@@ -739,11 +751,17 @@ def test_product_layout_follows_the_dimension_numbers():
         Product.of(Op("dot_general", [lhs, Parameter(np.dtype(np.int32), (7,))], _F32, (), {}))
 
 
-def test_rebound_launches_map_slots_and_keep_offsets():
+def test_induction_values_wrap_like_the_carry_type():
+    values = induction_values(250, 3, np.arange(4), np.dtype(np.uint8))
+    assert values.dtype == np.uint8 and values.tolist() == [250, 253, 0, 3]
+    assert induction_values(-2, 1, np.array(5), np.dtype(np.int32)).tolist() == 3
+
+
+def test_rebound_launches_map_slots_and_offset_induction_arrays():
     launch = Launch("source", "name", (0, 2, 3), 4, offsets=(0, 8, 0))
-    replayed = rebound(launch, {0: 10, 2: 12, 3: 13})
+    replayed = rebound(launch, {0: 10, 2: 12, 3: 13}, {0: 24})
     assert isinstance(replayed, Launch)
-    assert replayed.slots == (10, 12, 13) and replayed.offsets == (0, 8, 0)
+    assert replayed.slots == (10, 12, 13) and replayed.offsets == (24, 8, 0)
     assert (replayed.source, replayed.function, replayed.grid) == ("source", "name", 4)
 
 
