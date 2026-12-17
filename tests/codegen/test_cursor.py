@@ -37,3 +37,22 @@ def test_cursor_rejects_zero_storage_dimensions():
     """Verify that allocating a zero-length shared array raises EmitError."""
     with pytest.raises(EmitError, match="dimensions must be positive"):
         Cursor().allocate("float", (0,), space="threadgroup")
+
+
+def test_cursor_unrolls_short_element_loops():
+    """Short static loops unroll within the body budget; step loops and long loops do not."""
+    cursor = Cursor()
+    with cursor.loop(16) as i, cursor.loop(16) as j, cursor.loop(2) as k:
+        cursor.emit(f"out[{i}][{j}][{k}] = 0.0f;")
+    with cursor.loop(8, "_s", unroll=False), cursor.loop(32), cursor.loop("n"):
+        cursor.emit("step();")
+
+    pragma = '_Pragma("clang loop unroll(full)") for'
+    assert [line.strip().startswith(pragma) for line in cursor.lines if "for (" in line] == [
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
