@@ -71,7 +71,7 @@ def _rule_scan(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 
     # xs/ys keep their stacked positions under reverse, so the same
     # idx-based addressing serves both directions.
-    with cursor.loop(length, "_s", reverse=reverse) as idx:
+    with cursor.loop(length, "_s", reverse=reverse, unroll=False) as idx:
         # This iteration's xs are views into the stacked values, which are
         # immutable, so no copy is needed.
         x_slices = [

@@ -97,6 +97,10 @@ PID = ("_pid.x", "_pid.y", "_pid.z")
 # Loops over register arrays are fully unrolled: otherwise the arrays live in
 # stack memory.
 UNROLL = '_Pragma("clang loop unroll(full)")'
+# `Cursor.loop` unrolls element loops up to this count while the unrolled nest
+# stays under this many bodies. Measured on an M2: shorter limits leave small
+# arrays in stack memory, and unrolling counts of 32 costs more than it saves.
+UNROLL_COUNT, UNROLL_BODIES = 16, 256
 
 
 @dataclasses.dataclass(frozen=True)
@@ -259,6 +263,8 @@ class Cursor:
         # MSL functions the body calls, by name, emitted once above the
         # kernel in first-use order.
         self.helpers: dict[str, str] = {}
+        # Loop bodies the enclosing unrolled loops expand to.
+        self._unrolled = 1
 
     def require(self, name: str, source: str) -> str:
         """Register helper `source` under `name` once and return the name; the first source wins."""
@@ -324,11 +330,15 @@ class Cursor:
         self.emit("}")
 
     @contextlib.contextmanager
-    def loop(self, count: int | str, prefix: str = "_i", reverse: bool = False) -> Generator[str]:
+    def loop(
+        self, count: int | str, prefix: str = "_i", reverse: bool = False, *, unroll: bool = True
+    ) -> Generator[str]:
         """Emit a counted loop and yield its index.
 
         A count of one emits no loop and yields "0". Forward indices are unsigned;
-        a reverse loop runs from `count - 1` down to zero on a signed index.
+        a reverse loop runs from `count - 1` down to zero on a signed index. A short
+        loop over elements is fully unrolled, which keeps small arrays in registers;
+        `unroll=False` is for loops over steps, whose bodies are whole programs.
         """
         if count == 1:
             yield "0"
@@ -339,8 +349,18 @@ class Cursor:
             header = f"for (int {idx} = {first}; {idx} >= 0; --{idx})"
         else:
             header = f"for (uint {idx} = 0; {idx} < {count}; ++{idx})"
+        bodies = self._unrolled
+        if (
+            unroll
+            and isinstance(count, int)
+            and count <= UNROLL_COUNT
+            and bodies * count <= UNROLL_BODIES
+        ):
+            header = f"{UNROLL} {header}"
+            self._unrolled = bodies * count
         with self.block(header):
             yield idx
+        self._unrolled = bodies
 
     @contextlib.contextmanager
     def loop_nest(self, shape: tuple[int, ...], prefix: str = "_i") -> Generator[list[str]]:
