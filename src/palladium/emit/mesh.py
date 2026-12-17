@@ -454,7 +454,7 @@ class _Lowering:
 
         cursor = self.cursor
         with cursor.unrolled(_c=copies):
-            cursor.emit(f"const uint _e = _tid + _c * {self.threads};")
+            cursor.emit(f"const uint _e = _tid * {copies} + _c;")
             guard = cursor.block(f"if (_e < {units})") if units % self.threads else nullcontext()
             with guard:
                 cursor.emit(f"const uint _r = _e / {per_row}, _k = (_e % {per_row}) * {width};")
