@@ -14,6 +14,21 @@ from palladium.emit.tensorops import compile_kernel
 from palladium.trace import trace
 
 
+def _tile(extent: int) -> int:
+    """Tile edge along one output axis.
+
+    The widest tile that divides the axis keeps the product aligned. An axis no
+    tile divides takes masked edge tiles either way, and then a wide tile is
+    worth 2x to 4x on a long axis, while a short one needs its threadgroups.
+    """
+    for tile in (64, 32):
+        if extent % tile == 0:
+            return tile
+    if extent >= 512:
+        return 64
+    return 16 if extent % 16 == 0 or extent < 192 else 32
+
+
 @functools.lru_cache(maxsize=128)
 def gemm_source(
     batch: int, m: int, n: int, k: int, dtype: np.dtype
@@ -25,8 +40,7 @@ def gemm_source(
     Metal 4 TensorOps (`matmul2d`) handles the rest: edge tiles, K tails,
     and GPUs with matrix accelerators.
     """
-    tm = 64 if m % 64 == 0 else 32 if m % 32 == 0 else 16
-    tn = 64 if n % 64 == 0 else 32 if n % 32 == 0 else 16
+    tm, tn = _tile(m), _tile(n)
 
     def kernel(a, b, out):
         out[...] = jnp.matmul(a[...], b[...])

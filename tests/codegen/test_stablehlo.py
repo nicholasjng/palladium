@@ -260,6 +260,13 @@ def test_loop_replay_budget_is_checked():
         _compile(lambda x: lax.fori_loop(0, 100001, lambda i, y: y + 1, x), (4,))
 
 
+def test_gemm_tiles_are_wide_on_long_unaligned_axes():
+    """An axis no tile divides takes 64-wide masked tiles when long and small tiles when short."""
+    from palladium.stablehlo.gemm import _tile
+
+    assert [_tile(extent) for extent in (4096, 96, 1000, 300, 400, 100)] == [64, 32, 64, 32, 16, 16]
+
+
 def test_aligned_dot_reuses_the_pallas_gemm_without_input_copies():
     """SIMD-group matrices, or `matmul2d` on GPUs with matrix accelerators."""
     program = _compile(lambda a, b: a @ b, (32, 64), (64, 48))
