@@ -91,7 +91,7 @@ def make_solver(path: str, n: int):
     return solve
 
 
-@mew.parametrize(CASES, ids=IDS, tags="rk4-ensemble", use_real_time=True, unit="ms")
+@mew.parametrize(CASES, ids=IDS, tags="rk4-ensemble", use_real_time=True)
 def bench_rk4_ensemble(state: mew.State, path: str, n: int) -> None:
     """Validate and time a synchronized ensemble solve plus downstream JAX reduction.
 
@@ -114,7 +114,7 @@ def bench_rk4_ensemble(state: mew.State, path: str, n: int) -> None:
     try:
         device = jax.devices(platform)[0]
     except RuntimeError:
-        state.skip_with_error(f"No {platform} device; set JAX_PLATFORMS=metal,cpu")
+        state.skip_with_message(f"No {platform} device; set JAX_PLATFORMS=metal,cpu")
         return
 
     with jax.default_device(device):

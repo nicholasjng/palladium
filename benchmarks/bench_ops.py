@@ -86,9 +86,7 @@ CASES = [
 ]
 
 
-@mew.parametrize(
-    [{"case": case} for case in CASES], ids=CASES, use_real_time=True, unit="us", tags="ops"
-)
+@mew.parametrize([{"case": case} for case in CASES], ids=CASES, use_real_time=True, tags="ops")
 def bench_op(state: mew.State, case: str) -> None:
     fn, host = _case(case)
     run = jax.jit(fn)

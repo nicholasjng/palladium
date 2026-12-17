@@ -536,7 +536,7 @@ dev = [
     { name = "coverage", specifier = ">=7.10" },
     { name = "diffrax", specifier = ">=0.6" },
     { name = "hypothesis", specifier = ">=6.100" },
-    { name = "mew-bench", specifier = ">=0.1.0" },
+    { name = "mew-bench", specifier = ">=0.5" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.6" },
     { name = "ty", specifier = ">=0.0.66" },

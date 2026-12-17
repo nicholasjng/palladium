@@ -50,7 +50,7 @@ def _skip(state: mew.State, device, error: Exception) -> None:
     unsupported = isinstance(error, _Unsupported) or "UNIMPLEMENTED" in str(error)
     if device.platform == "metal" and not unsupported:
         raise error
-    state.skip_with_error(f"{device.platform}: {type(error).__name__}: {str(error)[:200]}")
+    state.skip_with_message(f"{device.platform}: {type(error).__name__}: {str(error)[:200]}")
 
 
 def _sbi_dense(params, opt, x, theta):
@@ -97,7 +97,6 @@ WORKLOADS = [
     [{"workload": name} for name in WORKLOADS],
     ids=WORKLOADS,
     use_real_time=True,
-    unit="us",
     tags="training",
 )
 def bench_step(state: mew.State, workload: str) -> None:
@@ -127,7 +126,6 @@ def bench_step(state: mew.State, workload: str) -> None:
     ids=["sbi_step", "llm_step", "sam_step", "cnf_update_kernels"],
     use_manual_time=True,
     min_time="3x",
-    unit="ms",
     tags="training",
 )
 def bench_first_call(state: mew.State, workload: str) -> None:

@@ -59,7 +59,7 @@ def _reference(kernel: str, x, w, b):
     return (x - mean) / np.sqrt(x.var(axis=1, keepdims=True) + 1e-5) * w + b
 
 
-@mew.parametrize(CASES, ids=IDS, tags="row-programs", use_manual_time=True, unit="ms")
+@mew.parametrize(CASES, ids=IDS, tags="row-programs", use_manual_time=True)
 def bench_row_program(state: mew.State, kernel: str, rows: int, columns: int) -> None:
     import palladium
 

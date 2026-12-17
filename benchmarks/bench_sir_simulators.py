@@ -117,7 +117,7 @@ def _candidate(name: str):
     return _torch_simulator(torch.compile(_interval, dynamic=False), "mps")
 
 
-@mew.parametrize(CASES, ids=IDS, tags="sir-simulators", use_real_time=True, unit="ms")
+@mew.parametrize(CASES, ids=IDS, tags="sir-simulators", use_real_time=True)
 def bench_sir_simulators(state: mew.State, candidate: str, draws: int) -> None:
     """Validate and time a full SIR batch using NumPy, Palladium, or Torch.
 
@@ -140,10 +140,10 @@ def bench_sir_simulators(state: mew.State, candidate: str, draws: int) -> None:
     try:
         simulate = _candidate(candidate)
     except ImportError:
-        state.skip_with_error("requires torch; run with `uv run --with torch`")
+        state.skip_with_message("requires torch; run with `uv run --with torch`")
         return
     if simulate is None:
-        state.skip_with_error("torch reports no MPS device")
+        state.skip_with_message("torch reports no MPS device")
         return
     theta = _theta(draws)
     start = time.perf_counter()

@@ -31,12 +31,15 @@ in float32 products and attention, which the check would have dropped.
 `benchmarks/conf.py` stamps each run's context with the commit (jj change
 and dirty state), `JAX_PLATFORMS`, the installed jax, jaxlib, jax-mps, mlx
 and palladium versions, the macOS version, the power source and low-power
-mode, and the Metal device's limits; `mew compare` prints them above its
-table.
+mode, and the Metal device's limits. `mew compare --show-context power
+--show-context versions` prints such fields above its table, and `mew
+compare` warns by itself when two files differ in machine, interpreter, mew
+version or commit.
 
 A workload that a platform does not support is skipped with its reason. On
-`metal`, only UNIMPLEMENTED counts as unsupported: any other failure shows
-its traceback in the row, and is a defect to fix before reading the rest.
+`metal`, only UNIMPLEMENTED counts as unsupported: any other failure is an
+error row (`skip.reason` is `error`, not `skipped`) with its traceback on
+stderr, and is a defect to fix before reading the rest.
 
 On `metal`, rows that go through the plugin (`bench_training.py`,
 `bench_dispatch.py::bench_small_call`, `bench_kernels.py`, `bench_ops.py`)
@@ -46,8 +49,8 @@ Execute: encoding, and waiting for the in-flight bound), `pool_misses` (new
 MTLBuffers), and for pipelined rows `gpu_fraction` (GPU busy time over wall
 time). `bench_kernels.py` reports `flops` per second
 and `bench_elementwise` `bytes` per second. `mew run` prints counters under
-each row and the `.jsonl` files keep them, but `mew compare` (0.3) compares
-times only.
+each row and the `.jsonl` files keep them; `mew compare -m counters.gpu_us`
+compares one in place of the time. Times in the files are nanoseconds.
 
 ## 1. Setup
 
@@ -78,12 +81,12 @@ device and keeps CPU available for setup.
 ```sh
 JAX_PLATFORMS=metal,cpu uv run mew run benchmarks/bench_training.py benchmarks/bench_dispatch.py benchmarks/bench_ops.py -o $R/metal.jsonl
 JAX_PLATFORMS=cpu       uv run mew run benchmarks/bench_training.py benchmarks/bench_dispatch.py benchmarks/bench_ops.py -o $R/cpu.jsonl
-uv run mew compare $R/metal.jsonl $R/cpu.jsonl
+uv run mew compare $R/cpu.jsonl $R/metal.jsonl
 ```
 
-`mew compare` measures every file against the last one, so put the baseline
-last. Rows a backend cannot run (Palladium's CNF kernels on CPU) are
-skipped and reported as missing.
+`mew compare` measures every file against the first one, so put the
+baseline first. Rows a backend cannot run (Palladium's CNF kernels on CPU)
+are skipped and reported as missing.
 
 ## 3. jax-mps, from a venv in its own checkout
 
@@ -101,7 +104,7 @@ cd ../palladium
 JAX_PLATFORMS=mps,cpu ../jax-mps/.venv/bin/mew run \
     benchmarks/bench_training.py benchmarks/bench_dispatch.py benchmarks/bench_kernels.py \
     -o $R/mps.jsonl
-uv run mew compare $R/metal.jsonl $R/mps.jsonl
+uv run mew compare $R/mps.jsonl $R/metal.jsonl
 ```
 
 Building jax-mps from source needs Xcode with its Metal toolchain (`xcrun
@@ -120,7 +123,7 @@ even though jax is installed:
 
 ```sh
 BENCH_BACKEND=mlx uv run --with mlx mew run benchmarks/bench_kernels.py -o $R/mlx.jsonl
-uv run mew compare -k bench_kernels $R/metal.jsonl $R/mps.jsonl $R/mlx.jsonl
+uv run mew compare -k bench_kernels $R/mlx.jsonl $R/metal.jsonl $R/mps.jsonl
 ```
 
 In that mode the file does not import jax, so the plugin is not loaded. A
@@ -145,11 +148,11 @@ for i in 1 2 3; do
   JAX_PLATFORMS=metal,cpu uv run mew run benchmarks/bench_training.py --append -o $R/metal.jsonl
   JAX_PLATFORMS=cpu       uv run mew run benchmarks/bench_training.py --append -o $R/cpu.jsonl
 done
-uv run mew compare $R/metal.jsonl $R/cpu.jsonl
+uv run mew compare $R/cpu.jsonl $R/metal.jsonl
 ```
 
-`mew compare` reduces repetitions to their median (`--statistic` picks
-another). Within one file, `--random-interleaving` shuffles the cases.
+`mew compare` pools the runs appended to a file and reduces them to their
+median. Within one file, `--random-interleaving` shuffles the cases.
 
 ## 6. Checklist for the M4 Pro (M2 close-out and M0)
 

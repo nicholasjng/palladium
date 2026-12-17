@@ -76,7 +76,7 @@ def _expected(sequence_length: int, causal: bool, head_dim: int) -> np.ndarray:
     return reference_attention(*_inputs(sequence_length, head_dim), causal=causal)
 
 
-@mew.parametrize(CASES, ids=IDS, tags="pallas-flash-attention", use_real_time=True, unit="ms")
+@mew.parametrize(CASES, ids=IDS, tags="pallas-flash-attention", use_real_time=True)
 def bench_pallas_flash_attention(
     state: mew.State,
     sequence_length: int,
@@ -111,7 +111,7 @@ def bench_pallas_flash_attention(
     separately; correctness is checked with NumPy before timing direct runtime dispatches.
     """
     if not device_limits():
-        state.skip_with_error("No Metal device")
+        state.skip_with_message("No Metal device")
         return
 
     import palladium
