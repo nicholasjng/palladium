@@ -33,7 +33,7 @@ IDS = [
 ]
 
 
-@mew.parametrize(CASES, ids=IDS, tags="cnf-training", use_real_time=True, unit="ms")
+@mew.parametrize(CASES, ids=IDS, tags="cnf-training", use_real_time=True)
 def bench_cnf_training(
     state: mew.State, platform: str, variant: str, interval: int, ffi: bool
 ) -> None:

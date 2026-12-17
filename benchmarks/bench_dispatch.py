@@ -31,7 +31,7 @@ def _setup(size: int):
     return run, x
 
 
-@mew.benchmark(use_real_time=True, unit="us")
+@mew.benchmark(use_real_time=True)
 def bench_small_call(state: mew.State) -> None:
     run, x = _setup(1024)
     plugin_stats.reset()
@@ -44,7 +44,7 @@ def bench_small_call(state: mew.State) -> None:
     plugin_stats.report(state, calls, wall=time.perf_counter() - start)
 
 
-@mew.benchmark(use_real_time=True, unit="ms")
+@mew.benchmark(use_real_time=True)
 def bench_elementwise(state: mew.State) -> None:
     run, x = _setup(256 * (1 << 20) // 4)
     for _ in range(3):

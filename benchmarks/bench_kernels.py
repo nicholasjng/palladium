@@ -89,13 +89,11 @@ MATMUL = [
 ]
 
 
-@mew.parametrize(
-    MATMUL, ids=[f"{c['dtype']}-n{c['n']}" for c in MATMUL], use_real_time=True, unit="us"
-)
+@mew.parametrize(MATMUL, ids=[f"{c['dtype']}-n{c['n']}" for c in MATMUL], use_real_time=True)
 def bench_matmul(state: mew.State, dtype: str, n: int) -> None:
     backend = _backend()
     if backend == "cpu":
-        state.skip_with_error("cpu: kernel rows compare GPU backends")
+        state.skip_with_message("cpu: kernel rows compare GPU backends")
         return
     rng = np.random.default_rng(0)
     a, b = (rng.uniform(-1, 1, (n, n)).astype(np.float32) for _ in range(2))
@@ -170,12 +168,11 @@ def _jax_attention(device, direction: str, causal: bool):
     ATTENTION,
     ids=[f"{c['direction']}-{'causal' if c['causal'] else 'full'}" for c in ATTENTION],
     use_real_time=True,
-    unit="ms",
 )
 def bench_attention(state: mew.State, direction: str, causal: bool) -> None:
     backend = _backend()
     if backend == "cpu":
-        state.skip_with_error("cpu: kernel rows compare GPU backends")
+        state.skip_with_message("cpu: kernel rows compare GPU backends")
         return
     rng = np.random.default_rng(0)
     q, k, v = (rng.standard_normal((BATCH, TOKENS, HEADS, DIM), np.float32) for _ in range(3))
@@ -228,12 +225,11 @@ VOCAB, WIDTH, ROWS = 32000, 1024, 8192
     [{"op": "gather"}, {"op": "scatter_add"}],
     ids=["gather", "scatter_add"],
     use_real_time=True,
-    unit="us",
 )
 def bench_embedding(state: mew.State, op: str) -> None:
     backend = _backend()
     if backend == "cpu":
-        state.skip_with_error("cpu: kernel rows compare GPU backends")
+        state.skip_with_message("cpu: kernel rows compare GPU backends")
         return
     rng = np.random.default_rng(0)
     table = rng.standard_normal((VOCAB, WIDTH), np.float32)

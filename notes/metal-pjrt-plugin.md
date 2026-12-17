@@ -616,7 +616,7 @@ the same time.
 ```sh
 JAX_PLATFORMS=metal,cpu uv run mew run benchmarks/bench_dispatch.py benchmarks/bench_training.py -o metal.jsonl
 JAX_PLATFORMS=mps,cpu ../jax-mps/.venv/bin/mew run benchmarks/bench_dispatch.py benchmarks/bench_training.py -o mps.jsonl
-uv run mew compare metal.jsonl mps.jsonl
+uv run mew compare mps.jsonl metal.jsonl
 ```
 
 Never install jax-mps into the project's `.venv`: its plugin registers in

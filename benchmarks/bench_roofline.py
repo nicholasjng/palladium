@@ -87,7 +87,7 @@ def _run_timed(state: mew.State, run, work: float, counter: str, scale: float) -
     state.set_counter(counter, work / statistics.median(times) / scale)
 
 
-@mew.benchmark(tags="roofline", use_manual_time=True, unit="ms")
+@mew.benchmark(tags="roofline", use_manual_time=True)
 def bench_copy_bandwidth(state: mew.State) -> None:
     kernel = _runtime.Kernel(
         """
@@ -115,7 +115,6 @@ kernel void copy4(device const float4* a [[buffer(0)]], device float4* b [[buffe
     ids=list(DTYPES),
     tags="roofline",
     use_manual_time=True,
-    unit="ms",
 )
 def bench_simdgroup_matrix_peak(state: mew.State, dtype: str) -> None:
     ctype = {"float32": "float", "float16": "half", "bfloat16": "bfloat"}[dtype]
@@ -160,7 +159,7 @@ def _matmul_kernel(x_ref, y_ref, o_ref):
     o_ref[...] = jnp.dot(x_ref[...], y_ref[...], preferred_element_type=o_ref.dtype)
 
 
-@mew.parametrize(MATMUL_CASES, ids=MATMUL_IDS, tags="roofline", use_manual_time=True, unit="ms")
+@mew.parametrize(MATMUL_CASES, ids=MATMUL_IDS, tags="roofline", use_manual_time=True)
 def bench_pallas_matmul(
     state: mew.State, size: int, dtype: str, tile_m: int, tile_n: int, policy: str
 ) -> None:
@@ -199,7 +198,7 @@ def bench_pallas_matmul(
     )
 
 
-@mew.parametrize(PLMTL_CASES, ids=PLMTL_IDS, tags="roofline", use_manual_time=True, unit="ms")
+@mew.parametrize(PLMTL_CASES, ids=PLMTL_IDS, tags="roofline", use_manual_time=True)
 def bench_plmtl_matmul(state: mew.State, size: int, tile_m: int, tile_n: int, tile_k: int) -> None:
     from palladium import plmtl
 
@@ -255,7 +254,6 @@ def _elementwise_kernel(x_ref, y_ref, o_ref):
     ids=[f"block{rows}x{columns}" for rows, columns in ELEMENTWISE_BLOCKS],
     tags="roofline",
     use_manual_time=True,
-    unit="ms",
 )
 def bench_pallas_elementwise(state: mew.State, rows: int, columns: int) -> None:
     import palladium
@@ -289,9 +287,7 @@ def bench_pallas_elementwise(state: mew.State, rows: int, columns: int) -> None:
     )
 
 
-@mew.parametrize(
-    ATTENTION_CASES, ids=ATTENTION_IDS, tags="roofline", use_manual_time=True, unit="ms"
-)
+@mew.parametrize(ATTENTION_CASES, ids=ATTENTION_IDS, tags="roofline", use_manual_time=True)
 def bench_pallas_attention(
     state: mew.State, policy: str, tile_q: int, tile_k: int, causal: bool
 ) -> None:

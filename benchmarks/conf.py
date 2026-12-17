@@ -13,8 +13,7 @@ import os
 import platform
 import subprocess
 import sys
-
-import mew
+from typing import Any
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples"))
 
@@ -35,20 +34,28 @@ def _low_power_mode() -> bool | None:
     return None
 
 
-mew.update_context(mew.vcs_context())
-mew.set_context("jax_platforms", os.environ.get("JAX_PLATFORMS"))
-mew.set_context("bench_backend", os.environ.get("BENCH_BACKEND"))
-mew.set_context("macos", platform.mac_ver()[0] or None)
-mew.set_context("power.source", "AC" if "AC Power" in _pmset("batt") else "battery")
-mew.set_context("power.low_power_mode", _low_power_mode())
-for package in ("jax", "jaxlib", "jax-mps", "mlx", "palladium"):
+def context() -> dict[str, Any]:
+    versions = {}
+    for package in ("jax", "jaxlib", "jax-mps", "mlx", "palladium"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    ctx: dict[str, Any] = {
+        "jax_platforms": os.environ.get("JAX_PLATFORMS"),
+        "bench_backend": os.environ.get("BENCH_BACKEND"),
+        "macos": platform.mac_ver()[0] or None,
+        "power": {
+            "source": "AC" if "AC Power" in _pmset("batt") else "battery",
+            "low_power_mode": _low_power_mode(),
+        },
+        "versions": versions,
+    }
     try:
-        mew.set_context(f"versions.{package}", importlib.metadata.version(package))
-    except importlib.metadata.PackageNotFoundError:
+        from palladium.device import device_limits
+    except ImportError:  # the jax-mps and MLX environments have no palladium
         pass
-try:
-    from palladium.device import device_limits
-except ImportError:  # the jax-mps and MLX environments have no palladium
-    pass
-else:
-    mew.set_context("metal_device", device_limits())
+    else:
+        ctx["metal_device"] = device_limits()
+
+    return ctx
