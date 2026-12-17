@@ -203,8 +203,8 @@ class WrapCache {
 
     // MR_WRAP_CACHE_BYTES overrides the budget, and 0 disables the cache.
     WrapCache()
-        : capacity_(env_bytes("MR_WRAP_CACHE_BYTES",
-                              runtime().recommended_max_working_set_size() / 4)) {}
+        : capacity_(
+              env_bytes("MR_WRAP_CACHE_BYTES", runtime().recommended_max_working_set_size() / 4)) {}
 
     void erase(std::list<Entry>::iterator it) {
         bytes_ -= it->length;
@@ -257,10 +257,14 @@ MRStatus mr_device_info(MRDeviceInfo* out_info, char** out_err_msg) {
         if (!out_info) throw std::invalid_argument("mr_device_info: out_info is null");
         MetalRuntime& rt = runtime();
         *out_info = MRDeviceInfo{
-            rt.max_threads_per_threadgroup(), rt.max_threadgroup_memory_length(),
-            rt.max_buffer_length(),           rt.recommended_max_working_set_size(),
-            rt.has_unified_memory(),          rt.supports_non_uniform_threadgroups(),
-            rt.apple_gpu_family(),            {},
+            rt.max_threads_per_threadgroup(),
+            rt.max_threadgroup_memory_length(),
+            rt.max_buffer_length(),
+            rt.recommended_max_working_set_size(),
+            rt.has_unified_memory(),
+            rt.supports_non_uniform_threadgroups(),
+            rt.apple_gpu_family(),
+            {},
         };
         std::strncpy(out_info->name, rt.device_name().c_str(), sizeof(out_info->name) - 1);
     });

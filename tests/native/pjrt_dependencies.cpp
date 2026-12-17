@@ -1,19 +1,19 @@
 // Exercise native readiness/errors with initialized storage and synthetic
 // producer failures. No invalid GPU memory accesses or production fault hooks.
-#include "plugin.h"
-
 #include <atomic>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
 
+#include "plugin.h"
+
 extern "C" {
 const PJRT_Api* GetPjrtApi();
 void palladium_pjrt_set_compiler(int (*)(const char*, size_t, void*));
 int pp_slot(void*, int, int, const int64_t*, size_t, const void*, size_t);
-int pp_kernel(void*, const char*, const char*, int, const int*, size_t, const size_t*, const size_t*,
-              const size_t*);
+int pp_kernel(void*, const char*, const char*, int, const int*, size_t, const size_t*,
+              const size_t*, const size_t*);
 void pp_output(void*, int);
 void pp_alias(void*, int, int);
 }

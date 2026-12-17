@@ -5,9 +5,9 @@
 // Compilation and execution are in executable.cpp.
 #include "plugin.h"
 
-#include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <list>
 #include <unordered_map>
@@ -214,7 +214,7 @@ namespace {
 struct Pool {
     using Free = std::list<std::unique_ptr<Buffer>>;
     std::mutex mutex;
-    Free lru;  // oldest release first
+    Free lru;                                                        // oldest release first
     std::unordered_map<size_t, std::deque<Free::iterator>> by_size;  // oldest first
     size_t bytes = 0, limit = 0;
     PoolCounters counters{};
@@ -242,8 +242,8 @@ struct Pool {
 Pool& pool() {
     static Pool* p = [] {
         auto* p = new Pool;
-        p->limit = env_bytes("PALLADIUM_POOL_BYTES",
-                             runtime().recommended_max_working_set_size() / 2);
+        p->limit =
+            env_bytes("PALLADIUM_POOL_BYTES", runtime().recommended_max_working_set_size() / 2);
         return p;
     }();
     return *p;
@@ -321,9 +321,9 @@ std::shared_ptr<Buffer> make_storage(size_t size_bytes) {
 PJRT_Error* make_buffer(PJRT_Device* device, PJRT_Buffer_Type type, const int64_t* dims,
                         size_t num_dims, PJRT_Buffer** out, std::shared_ptr<Buffer> storage) {
     if (!element_size(type)) {
-        return error(PJRT_Error_Code_UNIMPLEMENTED,
-                     "metal: buffers of PJRT element type " + std::to_string(type) +
-                         " are not supported");
+        return error(
+            PJRT_Error_Code_UNIMPLEMENTED,
+            "metal: buffers of PJRT element type " + std::to_string(type) + " are not supported");
     }
     auto buffer = std::make_unique<PJRT_Buffer>();
     buffer->device = device;
@@ -340,9 +340,9 @@ PJRT_Error* make_buffer(PJRT_Device* device, PJRT_Buffer_Type type, const int64_
 }
 
 PJRT_Error* deleted(const PJRT_Buffer* buffer) {
-    return buffer->storage ? nullptr
-                           : error(PJRT_Error_Code_FAILED_PRECONDITION,
-                                   "metal: the buffer has been deleted");
+    return buffer->storage
+               ? nullptr
+               : error(PJRT_Error_Code_FAILED_PRECONDITION, "metal: the buffer has been deleted");
 }
 
 PJRT_Error* wait_ready(const PJRT_Buffer* buffer) {
@@ -405,8 +405,9 @@ extern "C" {
 
 // The StableHLO version of the jaxlib that compiles: palladium._pjrt sets it
 // before jax creates the client.
-__attribute__((visibility("default"))) void palladium_pjrt_set_stablehlo_version(
-    int64_t major, int64_t minor, int64_t patch) {
+__attribute__((visibility("default"))) void palladium_pjrt_set_stablehlo_version(int64_t major,
+                                                                                 int64_t minor,
+                                                                                 int64_t patch) {
     stablehlo_version[0] = major;
     stablehlo_version[1] = minor;
     stablehlo_version[2] = patch;
@@ -582,9 +583,9 @@ PJRT_Api make_api() {
             return error(PJRT_Error_Code_UNIMPLEMENTED,
                          "metal: device buffers are dense and row-major");
         }
-        PJRT_Device* device = args->device       ? args->device
-                              : args->memory     ? as_memory(args->memory)->device
-                                                 : &args->client->device;
+        PJRT_Device* device = args->device   ? args->device
+                              : args->memory ? as_memory(args->memory)->device
+                                             : &args->client->device;
         PJRT_Buffer* buffer;
         if (PJRT_Error* e = make_buffer(device, args->type, args->dims, args->num_dims, &buffer)) {
             return e;
@@ -604,8 +605,8 @@ PJRT_Api make_api() {
     api.PJRT_Client_CreateUninitializedBuffer =
         [](PJRT_Client_CreateUninitializedBuffer_Args* args) -> PJRT_Error* {
         PJRT_Device* device = args->device ? args->device : &args->client->device;
-        return make_buffer(device, args->shape_element_type, args->shape_dims,
-                           args->shape_num_dims, &args->buffer);
+        return make_buffer(device, args->shape_element_type, args->shape_dims, args->shape_num_dims,
+                           &args->buffer);
     };
 
     api.PJRT_TopologyDescription_Destroy =
@@ -632,14 +633,13 @@ PJRT_Api make_api() {
     api.PJRT_TopologyDescription_Fingerprint =
         [](PJRT_TopologyDescription_Fingerprint_Args* args) -> PJRT_Error* {
         const PJRT_DeviceDescription* d = args->topology->description;
-        args->fingerprint = std::hash<std::string>{}(d->kind + "/" +
-                                                     std::to_string(d->apple_gpu_family));
+        args->fingerprint =
+            std::hash<std::string>{}(d->kind + "/" + std::to_string(d->apple_gpu_family));
         return nullptr;
     };
     // Without these, a topology made apart from a client (jax's
     // get_topology_desc) calls a null pointer.
-    api.PJRT_TopologyDescription_Create =
-        [](PJRT_TopologyDescription_Create_Args*) -> PJRT_Error* {
+    api.PJRT_TopologyDescription_Create = [](PJRT_TopologyDescription_Create_Args*) -> PJRT_Error* {
         return error(PJRT_Error_Code_UNIMPLEMENTED,
                      "metal: a topology comes from the client, not from a name");
     };

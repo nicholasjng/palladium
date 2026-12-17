@@ -5,10 +5,10 @@
 // buffer and commits without waiting. Host steps and branches need values the
 // GPU has yet to compute: Execute commits what it has encoded, waits, and
 // goes on in a new command buffer.
-#include <cstdlib>
-#include <cstring>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -46,9 +46,9 @@ struct Kernel {
     int host = -1;
     int64_t skip = 0;
     std::shared_ptr<ComputePipeline> pipeline;
-    std::vector<int> slots;  // bound at buffer indices 0..n-1
+    std::vector<int> slots;       // bound at buffer indices 0..n-1
     std::vector<size_t> offsets;  // byte offset of each binding
-    Dim3 grid, threadgroup;  // an empty threadgroup lets the pipeline choose
+    Dim3 grid, threadgroup;       // an empty threadgroup lets the pipeline choose
 };
 
 struct Program {
@@ -111,7 +111,8 @@ struct PJRT_Executable {
 };
 
 // One replica and one computation on device 0, as a DeviceAssignmentProto:
-// replica_count = 1, computation_count = 1, computation_devices { replica_device_ids: 0 }.
+// replica_count = 1, computation_count = 1, computation_devices {
+// replica_device_ids: 0 }.
 struct PJRT_DeviceAssignmentSerialized {
     const char bytes[8] = {0x08, 0x01, 0x10, 0x01, 0x1a, 0x02, 0x08, 0x00};
 };
@@ -154,10 +155,12 @@ EXPORT void pp_error(Program* p, int code, const char* message) {
     p->error_message = message;
 }
 
-// Adds a slot and returns its id; parameters number in the order they are added.
+// Adds a slot and returns its id; parameters number in the order they are
+// added.
 EXPORT int pp_slot(Program* p, int kind, int type, const int64_t* dims, size_t rank,
                    const void* data, size_t data_size) {
-    Slot slot{.kind = (Slot::Kind)kind, .type = (PJRT_Buffer_Type)type, .dims = {dims, dims + rank}};
+    Slot slot{
+        .kind = (Slot::Kind)kind, .type = (PJRT_Buffer_Type)type, .dims = {dims, dims + rank}};
     slot.bytes = element_size(slot.type);
     for (int64_t d : slot.dims) slot.bytes *= (size_t)d;
     if (kind == Slot::Parameter) slot.parameter = p->num_parameters++;
@@ -212,8 +215,7 @@ EXPORT void pp_compile(Program* p, const char* msl, const char* function, int ma
 
 // A call of host function `id` on the contents of `slots`, each from its byte
 // offset, once the GPU has computed them.
-EXPORT void pp_host(Program* p, int id, const int* slots, size_t num_slots,
-                    const size_t* offsets) {
+EXPORT void pp_host(Program* p, int id, const int* slots, size_t num_slots, const size_t* offsets) {
     Kernel step;
     step.kind = Kernel::Host;
     step.host = id;
@@ -256,7 +258,8 @@ namespace {
 PJRT_Error* compile(PJRT_Client_Compile_Args* args) {
     if (!compiler) {
         return error(PJRT_Error_Code_FAILED_PRECONDITION,
-                     "metal: no compiler registered; load the plugin through palladium._pjrt");
+                     "metal: no compiler registered; load the plugin through "
+                     "palladium._pjrt");
     }
     const PJRT_Program* program = args->program;
     if (std::string(program->format, program->format_size) != "mlir") {
@@ -367,9 +370,9 @@ void throttle() {
 // Encodes the kernels into one command buffer and returns without waiting:
 // the outputs are defined, and `completion` set, once the GPU is done. A host
 // step or a conditional branch first waits for the work encoded so far.
-PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device,
-                    PJRT_Buffer* const* args, size_t num_args, PJRT_Buffer** outputs,
-                    std::shared_ptr<Completion> completion, const PJRT_ExecuteOptions* options) {
+PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device, PJRT_Buffer* const* args,
+                    size_t num_args, PJRT_Buffer** outputs, std::shared_ptr<Completion> completion,
+                    const PJRT_ExecuteOptions* options) {
     const Program& p = *program;
     if ((int)num_args != p.num_parameters) {
         return error(PJRT_Error_Code_INVALID_ARGUMENT,
@@ -487,7 +490,8 @@ PJRT_Error* execute(std::shared_ptr<Program> program, PJRT_Device* device,
             }
             return nullptr;
         };
-        Launch launch;  // reused: add() encodes it at once, and buffers keep their capacity
+        Launch launch;  // reused: add() encodes it at once, and buffers keep their
+                        // capacity
         std::vector<void*> contents;
         std::vector<double> profile(profiling() ? p.kernels.size() : 0);
         for (size_t pc = 0; pc < p.kernels.size(); ++pc) {
@@ -587,7 +591,8 @@ extern "C" {
 struct PalladiumPjrtStats {
     uint64_t executions, command_buffers, launches;
     double encode_seconds, throttle_seconds, gpu_busy_seconds, gpu_sum_seconds;
-    // Buffer pool: hits, new MTLBuffers (count, bytes, seconds), dropped releases.
+    // Buffer pool: hits, new MTLBuffers (count, bytes, seconds), dropped
+    // releases.
     uint64_t pool_hits, pool_misses, allocated_bytes, pool_dropped;
     double allocation_seconds;
 };
@@ -768,15 +773,14 @@ void add_executable_api(PJRT_Api& api) {
         if (args->num_devices != 1) {
             return error(PJRT_Error_Code_INVALID_ARGUMENT, "metal: one device per execution");
         }
-        PJRT_Device* device =
-            args->execute_device ? args->execute_device : &exe->client->device;
+        PJRT_Device* device = args->execute_device ? args->execute_device : &exe->client->device;
         auto completion = std::make_shared<Completion>();
         std::vector<std::shared_ptr<Completion>> dependencies;
         for (size_t i = 0; i < args->num_args; ++i) {
             dependencies.push_back(args->argument_lists[0][i]->ready);
         }
-        if (PJRT_Error* e = execute(exe->program, device, args->argument_lists[0],
-                                    args->num_args, args->output_lists[0], completion, args->options)) {
+        if (PJRT_Error* e = execute(exe->program, device, args->argument_lists[0], args->num_args,
+                                    args->output_lists[0], completion, args->options)) {
             return e;
         }
         // Queue ordering covers GPU data dependencies, but completion callbacks
