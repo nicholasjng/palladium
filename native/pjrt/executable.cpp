@@ -58,6 +58,7 @@ struct Program {
     // A static loop replays launches with different slots. Compile each source
     // once per executable; a pipeline does not need its library afterwards.
     std::map<std::tuple<std::string, std::string, int>, std::shared_ptr<ComputePipeline>> pipelines;
+    std::mutex pipelines_mutex;  // pp_compile runs on several threads
     std::vector<int> outputs;
     std::vector<std::pair<int, int>> aliases;  // parameter, output
     int num_parameters = 0;
@@ -121,6 +122,26 @@ struct PJRT_LoadedExecutable {
     bool deleted = false;
 };
 
+namespace {
+
+// The pipeline of `function` in `msl`, compiled once per executable. Compiles
+// outside the lock: a race compiles twice and keeps the first.
+std::shared_ptr<ComputePipeline> pipeline_for(Program* p, const char* msl, const char* function,
+                                              int math_mode) {
+    auto key = std::make_tuple(std::string(msl), std::string(function), math_mode);
+    {
+        std::lock_guard lock(p->pipelines_mutex);
+        auto found = p->pipelines.find(key);
+        if (found != p->pipelines.end()) return found->second;
+    }
+    Library library(runtime().device(), msl, (MathMode)math_mode);
+    auto pipeline = library.pipeline(function);
+    std::lock_guard lock(p->pipelines_mutex);
+    return p->pipelines.emplace(std::move(key), std::move(pipeline)).first->second;
+}
+
+}  // namespace
+
 extern "C" {
 
 #define EXPORT __attribute__((visibility("default")))
@@ -161,16 +182,11 @@ EXPORT int pp_kernel(Program* p, const char* msl, const char* function, int math
         return -1;
     }
     try {
-        auto key = std::make_tuple(std::string(msl), std::string(function), math_mode);
-        auto found = p->pipelines.find(key);
-        if (found == p->pipelines.end()) {
-            Library library(runtime().device(), msl, (MathMode)math_mode);
-            found = p->pipelines.emplace(std::move(key), library.pipeline(function)).first;
-        }
+        auto pipeline = pipeline_for(p, msl, function, math_mode);
         auto bound_offsets = offsets ? std::vector<size_t>(offsets, offsets + num_slots)
                                      : std::vector<size_t>(num_slots);
         Kernel kernel;
-        kernel.pipeline = found->second;
+        kernel.pipeline = std::move(pipeline);
         kernel.slots.assign(slots, slots + num_slots);
         kernel.offsets = std::move(bound_offsets);
         kernel.grid = {grid[0], grid[1], grid[2]};
@@ -180,6 +196,17 @@ EXPORT int pp_kernel(Program* p, const char* msl, const char* function, int math
     } catch (const MetalError& e) {
         pp_error(p, PJRT_Error_Code_INTERNAL, e.what());
         return -1;
+    }
+}
+
+// Compiles a kernel ahead of its pp_kernel calls, from any thread: Metal takes
+// tens of milliseconds per source it has not cached, and compiles several at
+// once. A failure is left for pp_kernel to meet and report in program order.
+EXPORT void pp_compile(Program* p, const char* msl, const char* function, int math_mode) {
+    if (!is_math_mode(math_mode)) return;
+    try {
+        pipeline_for(p, msl, function, math_mode);
+    } catch (const MetalError&) {
     }
 }
 

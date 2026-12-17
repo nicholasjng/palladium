@@ -19,6 +19,7 @@ import functools
 import itertools
 import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -74,6 +75,8 @@ class _Stats(ctypes.Structure):
 
 
 _COMPILER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+# Threads compiling a program's kernels: past 8, a cold compile got no faster on an M2.
+_COMPILE_THREADS = 8
 _HOST = ctypes.CFUNCTYPE(
     ctypes.c_int,
     ctypes.c_int,
@@ -126,6 +129,7 @@ _SIGNATURES = {
             ctypes.POINTER(ctypes.c_size_t),
         ],
     ),
+    "pp_compile": (None, [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]),
     "pp_output": (None, [ctypes.c_void_p, ctypes.c_int]),
     "pp_alias": (None, [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]),
     "palladium_pjrt_stats": (None, [ctypes.POINTER(_Stats), ctypes.c_int]),
@@ -277,6 +281,16 @@ def _describe(lib: ctypes.CDLL, builder: int, code: bytes) -> None:
         )
         if status < 0:
             raise _Recorded
+    # Metal compiles a source it has not cached in tens of milliseconds, and
+    # several at once; ctypes releases the GIL for each call.
+    kernels = dict.fromkeys(
+        (step.source.encode(), step.function.encode(), step.math_mode)
+        for step in program.steps
+        if not isinstance(step, (Branch, HostCall))
+    )
+    if len(kernels) > 1:
+        with ThreadPoolExecutor(min(len(kernels), _COMPILE_THREADS)) as pool:
+            list(pool.map(lambda kernel: lib.pp_compile(builder, *kernel), kernels))
     for launch in program.steps:
         if isinstance(launch, Branch):
             lib.pp_branch(builder, -1 if launch.slot is None else launch.slot, launch.skip)

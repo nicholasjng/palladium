@@ -223,6 +223,11 @@ tag>` also resolves offsets with `nm -n`.
    - `pp_kernel(msl, function, math_mode, slots, grid, threadgroup,
      offsets)`: compiles the MSL, cached per executable by source, entry
      point and math mode; an empty threadgroup lets the pipeline choose.
+     Before the steps, `_pjrt` compiles the distinct kernels on eight
+     threads through `pp_compile`: a source Metal has not cached takes tens
+     of milliseconds, and a cold first call of the SBI step fell from 2.2 s
+     to 0.7 s on an M2. Metal keeps compiled sources across processes, so
+     this matters for the first run of a program and after an upgrade.
    - `pp_host(id, slots, offsets)`: a call of a Python function on the
      contents of the slots, and `pp_branch(slot, skip)`: skip steps (back,
      when negative) if the boolean in the slot is false, or always without
