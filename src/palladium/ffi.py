@@ -129,7 +129,12 @@ class FfiCallable:
         check_dtypes(shapes)
         spec = trace(self._staged, *shapes)
         check_threadgroup(params.threadgroup_dims)
-        msl, stats = emit_msl_stats(spec, dot_general=params.dot_general, program=params.program)
+        msl, stats = emit_msl_stats(
+            spec,
+            dot_general=params.dot_general,
+            program=params.program,
+            math_mode=params.math_mode,
+        )
         log_compile(spec, msl, stats, params.threadgroup_dims)
         return spec, msl, launch_attributes(spec, msl, params)
 
@@ -170,6 +175,7 @@ class FfiCallable:
             self._params.threadgroup_dims,
             dot_general=self._params.dot_general,
             program=self._params.program,
+            math_mode=self._params.math_mode,
         )
 
     def __call__(self, *args):
@@ -265,7 +271,12 @@ def pallas_lowering(ctx, *in_nodes, interpret: Any = False, **params):
     spec = spec_from_params(params)
     check_dtypes(ctx.avals_in)
     check_threadgroup(options.threadgroup_dims)
-    msl_source = emit_msl(spec, dot_general=options.dot_general, program=options.program)
+    msl_source = emit_msl(
+        spec,
+        dot_general=options.dot_general,
+        program=options.program,
+        math_mode=options.math_mode,
+    )
     rule = jax.ffi.ffi_lowering(
         _TARGET_NAME,
         operand_output_aliases=dict(spec.aliases) or None,

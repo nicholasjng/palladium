@@ -691,7 +691,7 @@ def _emit_simdgroup(plan: _AttentionPlan, spec: KernelSpec, kernel_name: str | N
         if plan.logsumexp:  # the four lanes of a row hold the same state; one writes it
             row = f"(group.x * {heads} + group.y) * {plan.query_length} + _row0 + 8 * i"
             with cursor.block("if (_fn == 0)"):
-                cursor.emit(f"logsumexp[{row}] = _m[i] + precise::log(_l[i]);")
+                cursor.emit(f"logsumexp[{row}] = _m[i] + metal::precise::log(_l[i]);")
 
     params = (
         *_BUFFERS,

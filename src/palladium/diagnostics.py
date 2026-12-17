@@ -86,6 +86,7 @@ def explain_spec(
     *,
     dot_general: str = "auto",
     program: str = "thread",
+    math_mode: str = "fast",
 ) -> KernelDiagnostics:
     """Emit a traced kernel and report its geometry and declared storage.
 
@@ -96,7 +97,7 @@ def explain_spec(
     threadgroup : tuple of int or None, optional
         One to three positive dimensions, or None for runtime selection. Cooperative
         kernels require their fixed group size.
-    dot_general, program : str, optional
+    dot_general, program, math_mode : str, optional
         The emission options of `CompilerParams`.
 
     Returns
@@ -120,7 +121,7 @@ def explain_spec(
     An unavailable Metal device leaves the shared-memory limit unknown. Resource counts
     describe declarations rather than compiler-measured stack or register use.
     """
-    msl, stats = emit_msl_stats(spec, dot_general=dot_general, program=program)
+    msl, stats = emit_msl_stats(spec, dot_general=dot_general, program=program, math_mode=math_mode)
     return _diagnostics(spec, msl, stats, threadgroup)
 
 

@@ -521,9 +521,14 @@ as XLA does. The
 keeps its in-bounds elements, but jax masks the gradients of `scatter_max`
 and its relatives by XLA's rule, and the tangents are NaN otherwise.
 
-Elementary functions are Metal's `precise::` forms. Under RELAXED math the
+Elementary functions are Metal's `precise::` forms in the plugin's own
+kernels, which run SAFE, and in Pallas kernels that ask for SAFE math. The
 plain ones are approximations: `log(1 + 1e-7)` is 40% off, `exp` and `pow`
-up to 60 ulp, `tanh` 70 ulp, against 1 to 3 ulp, at the same speed on an M2.
+up to 60 ulp, `tanh` 70 ulp, against 1 to 3 ulp. The precise forms cost
+time: on an M2 the CNF update with Palladium's kernels, mostly `tanh`, took
+466 µs with them and 70 µs without, and the SBI dense update, `exp` and
+`log`, 528 against 287 µs. A Pallas kernel in RELAXED or FAST math, the
+default, therefore gets the plain forms; `log2` is precise in every mode.
 Helpers cover what Metal gets wrong in every mode: `tanh` past 44 is NaN,
 `atan2` is NaN at the origin and takes the wrong branch for a negative zero
 `x`, `clamp` of a NaN is a bound, `sin` reduces its argument in the

@@ -25,6 +25,7 @@ from palladium.emit.core import (
     msl_type,
 )
 from palladium.emit.mesh import lower_mesh_program
+from palladium.emit.numeric import math_functions
 from palladium.emit.tensorops import compile_kernel, uses_tensorops
 from palladium.emit.threadgroup import lower_row_program
 from palladium.trace import KernelSpec
@@ -39,6 +40,7 @@ def emit_msl_stats(
     *,
     dot_general: str = "auto",
     program: str = "thread",
+    math_mode: str = "fast",
 ) -> tuple[str, EmitStats]:
     """`emit_msl` with the storage the kernel declares; arguments and errors are the same.
 
@@ -48,6 +50,14 @@ def emit_msl_stats(
     thread-local bytes. The counts cover declarations only: not compiler
     temporaries, liveness, or register use inside MPP operations.
     """
+    source, stats = _emit(spec, kernel_name, dot_general, program)
+    return math_functions(source, math_mode), stats
+
+
+def _emit(
+    spec: KernelSpec, kernel_name: str | None, dot_general: str, program: str
+) -> tuple[str, EmitStats]:
+    """The kernel through the lowering its options select, with precise math functions."""
     if dot_general not in DOT_GENERAL_POLICIES:
         raise ValueError("dot_general must be 'auto', 'default', 'tensorops', or 'simdgroup'")
     if program not in PROGRAM_SCOPES:
@@ -224,6 +234,7 @@ def emit_msl(
     *,
     dot_general: str = "auto",
     program: str = "thread",
+    math_mode: str = "fast",
 ) -> str:
     """Generate the Metal kernel of a traced Pallas specification.
 
@@ -243,6 +254,10 @@ def emit_msl(
         "thread" (default) runs each program as one Metal thread, or as one
         threadgroup when a dot lowers cooperatively. "threadgroup" runs each
         program as one threadgroup of rows.
+    math_mode : {"fast", "relaxed", "safe"}, optional
+        The mode the kernel will be compiled in, "fast" by default. "safe" keeps
+        Metal's precise exp, log, pow, sqrt and tanh, within 3 ulp; the other
+        modes get its plain ones, which are faster and approximate.
 
     Returns
     -------
@@ -257,7 +272,7 @@ def emit_msl(
     UnsupportedPrimitiveError
         A primitive has no lowering rule.
     ValueError
-        `dot_general` is unknown.
+        `dot_general`, `program` or `math_mode` is unknown.
 
     See Also
     --------
@@ -267,4 +282,6 @@ def emit_msl(
     -----
     A cooperative kernel must be launched with the threadgroup it was emitted for.
     """
-    return emit_msl_stats(spec, kernel_name, dot_general=dot_general, program=program)[0]
+    return emit_msl_stats(
+        spec, kernel_name, dot_general=dot_general, program=program, math_mode=math_mode
+    )[0]

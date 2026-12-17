@@ -65,7 +65,9 @@ class CompilerParams(pl.CompilerParams):
         One to three positive dimensions; None lets the runtime choose.
         Cooperative kernels fix their own and reject another.
     math_mode : MathMode or str, optional
-        FAST by default. Compensated arithmetic needs SAFE.
+        FAST by default. Compensated arithmetic needs SAFE, which also keeps
+        Metal's precise exp, log, pow, sqrt and tanh; RELAXED and FAST kernels
+        get the plain ones, which are faster and approximate.
     dimension_semantics : tuple of str or None, optional
         "parallel" or "arbitrary" per grid axis, as in Mosaic. Read only for
         kernels that keep scratch between programs: axes not marked "parallel"
