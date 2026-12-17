@@ -83,6 +83,29 @@ MRStatus mr_guard(char** out_err_msg, Fn&& fn) {
     }
 }
 
+// The id of the VM object a map entry maps, or 0 for none; `page` is in the
+// entry. The page query is constant time, and names the entry's own object
+// unless it found the page down a shadow chain; the region query that
+// reports the id walks every page of the entry, 0.5 ms per GiB.
+uint64_t entry_object(mach_vm_address_t page) {
+    vm_page_info_basic_data_t basic;
+    mach_msg_type_number_t count = VM_PAGE_INFO_BASIC_COUNT;
+    if (mach_vm_page_info(mach_task_self(), page, VM_PAGE_INFO_BASIC, (vm_page_info_t)&basic,
+                          &count) == KERN_SUCCESS &&
+        basic.depth == 0 && basic.object_id != 0) {
+        return basic.object_id;
+    }
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (mach_vm_region_recurse(mach_task_self(), &page, &size, &depth,
+                               (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return info.is_submap ? 0 : info.object_id_full;
+}
+
 // The VM objects behind [start, start + length): (entry start, object, offset)
 // for each map entry it spans, or nullopt if part of it is unmapped, not
 // read-write, or not backed by an object. One allocation can span several
@@ -95,18 +118,20 @@ std::optional<std::vector<uint64_t>> region_signature(uintptr_t start, size_t le
         mach_vm_address_t entry = addr;
         mach_vm_size_t size = 0;
         natural_t depth = 0;
-        vm_region_submap_info_data_64_t info;
-        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
         if (mach_vm_region_recurse(mach_task_self(), &entry, &size, &depth,
                                    (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS) {
             return std::nullopt;
         }
         // mach_vm_region_recurse moves `entry` forward when `addr` falls in a hole.
-        if (entry > addr || info.is_submap || info.object_id_full == 0) return std::nullopt;
+        if (entry > addr || info.is_submap) return std::nullopt;
         if (!(info.protection & VM_PROT_READ) || !(info.protection & VM_PROT_WRITE)) {
             return std::nullopt;
         }
-        signature.insert(signature.end(), {entry, info.object_id_full, info.offset});
+        uint64_t object = entry_object(addr);
+        if (object == 0) return std::nullopt;
+        signature.insert(signature.end(), {entry, object, info.offset});
         addr = entry + size;
     }
     return signature;
