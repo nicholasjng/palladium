@@ -508,15 +508,11 @@ wheels = [
 name = "palladium"
 version = "0.1.0"
 source = { editable = "." }
-default-groups = ["build", "dev"]
 dependencies = [
     { name = "jax" },
 ]
 
 [package.dev-dependencies]
-build = [
-    { name = "scikit-build-core" },
-]
 dev = [
     { name = "coverage" },
     { name = "diffrax" },
@@ -531,24 +527,14 @@ dev = [
 requires-dist = [{ name = "jax", specifier = ">=0.12,<0.13" }]
 
 [package.metadata.requires-dev]
-build = [{ name = "scikit-build-core", specifier = ">=1.0" }]
 dev = [
     { name = "coverage", specifier = ">=7.10" },
     { name = "diffrax", specifier = ">=0.6" },
     { name = "hypothesis", specifier = ">=6.100" },
     { name = "mew-bench", specifier = ">=0.5" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "ruff", specifier = ">=0.6" },
-    { name = "ty", specifier = ">=0.0.66" },
-]
-
-[[package]]
-name = "pathspec"
-version = "1.1.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/5a/82/42f767fc1c1143d6fd36efb827202a2d997a375e160a71eb2888a925aac1/pathspec-1.1.1.tar.gz", hash = "sha256:17db5ecd524104a120e173814c90367a96a98d07c45b2e10c2f3919fff91bf5a", size = 135180, upload-time = "2026-04-27T01:46:08.907Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/d9/7fb5aa316bc299258e68c73ba3bddbc499654a07f151cba08f6153988714/pathspec-1.1.1-py3-none-any.whl", hash = "sha256:a00ce642f577bf7f473932318056212bc4f8bfdf53128c78bbd5af0b9b20b189", size = 57328, upload-time = "2026-04-27T01:46:07.06Z" },
+    { name = "pytest", specifier = ">=9" },
+    { name = "ruff", specifier = ">=0.17.0" },
+    { name = "ty", specifier = ">=1.0.0" },
 ]
 
 [[package]]
@@ -608,19 +594,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/68/99/0965ccbdb7243221b33c89b9a7a4fbe58b3097794eeef86bd38afd405b47/ruff-0.17.8-py3-none-win32.whl", hash = "sha256:50575bffb2dca4d030675804713f9530aa96d5051af66311d42e5d791c80fdbe", size = 10031236, upload-time = "2026-12-17T17:07:16.763Z" },
     { url = "https://files.pythonhosted.org/packages/78/5d/dea1523ad4c93242561f12253f1abf8007da8f065670190e1262fc6144a5/ruff-0.17.8-py3-none-win_amd64.whl", hash = "sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2", size = 10492674, upload-time = "2026-12-17T17:07:19.532Z" },
     { url = "https://files.pythonhosted.org/packages/e8/96/70da578a24876784bc3f79f4b7a1fa1b62e223d5583df41edd8794b23929/ruff-0.17.8-py3-none-win_arm64.whl", hash = "sha256:905fbc444636ab1625d9344b7a73053224a1012d18341d589cdce69b8f924c04", size = 9975276, upload-time = "2026-12-17T17:07:22.226Z" },
-]
-
-[[package]]
-name = "scikit-build-core"
-version = "1.2.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "packaging" },
-    { name = "pathspec" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b2/d8/34a4c4eb35f7be68332f420a7b0db252d9c7bfe2bd395a02f321c7f3e338/scikit_build_core-1.2.0.tar.gz", hash = "sha256:03ee1bc2e82c238fa175a805444f9d1587e0e36fd55243b14486c970d8601826", size = 536281, upload-time = "2026-12-11T01:17:51.209Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/af/0f9dd5185438dabd0ef8e0b9dd449aa486259a46678f0f4ddbaee8a17203/scikit_build_core-1.2.0-py3-none-any.whl", hash = "sha256:f9f39809abdf23995bd146995da80372d5304ab74cda4adce2b5ef2d19d114a5", size = 300483, upload-time = "2026-12-11T01:17:49.637Z" },
 ]
 
 [[package]]

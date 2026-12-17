@@ -1,5 +1,6 @@
 [build-system]
-requires = ["scikit-build-core>=1.0"]
+# CMake asks jax for the XLA FFI headers (jax.ffi.include_dir()).
+requires = ["scikit-build-core>=1.0", "jax>=0.12,<0.13"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -25,23 +26,15 @@ cmake.version = ">=3.24"
 cmake.build-type = "Release"
 
 [dependency-groups]
-build = ["scikit-build-core>=1.0"]
 dev = [
     "coverage>=7.10",
     "diffrax>=0.6",
     "hypothesis>=6.100",
     "mew-bench>=0.5",
-    "pytest>=8",
-    "ruff>=0.6",
-    "ty>=0.0.66",
+    "pytest>=9",
+    "ruff>=0.17.0",
+    "ty>=1.0.0",
 ]
-
-[tool.uv]
-no-build-isolation-package = ["palladium"]
-default-groups = ["build", "dev"]
-
-[tool.uv.extra-build-dependencies]
-palladium = ["jax"]
 
 [tool.ty.environment]
 # Tests and benchmarks import the shared workloads from examples/.
@@ -55,11 +48,11 @@ allowed-unresolved-imports = ["torch", "sbi.**", "matplotlib.**"]
 benchpaths = ["benchmarks"]
 setup = "benchmarks/conf.py"
 
-[tool.pytest.ini_options]
+[tool.pytest]
 markers = [
     "fuzz: differential fuzzing against the interpret oracle; GPU-bound and slow, run explicitly with -m fuzz",
 ]
-addopts = '-m "not fuzz"'
+addopts = ["-m", "not fuzz"]
 testpaths = ["tests"]
 
 [tool.coverage.run]

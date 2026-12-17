@@ -20,6 +20,19 @@ the CPU FFI target (`native/ffi`) and the `metal` PJRT plugin
 is stripped; `uv sync --reinstall-package palladium -C install.strip=false`
 keeps its symbols for Instruments or `sample`.
 
+The package build is isolated: uv compiles against jax in a temporary
+environment, so its tree under `build/` is of no use to an editor. For
+clangd, configure the developer tree `build/clangd` against the project
+environment:
+
+```sh
+uv run --no-sync python scripts/configure-clangd.py
+```
+
+This copies `build/clangd/compile_commands.json` to the repository root.
+`cmake --build build/clangd` then checks that the C++ compiles without
+reinstalling; Python loads the installed libraries, not this tree's.
+
 ## Select the plugin
 
 JAX loads the `metal` plugin only when `JAX_PLATFORMS` names it. Put it first

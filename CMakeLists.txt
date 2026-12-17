@@ -4,19 +4,22 @@ project(palladium LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# compile_commands.json for clangd, also when built without scikit-build-core.
+# compile_commands.json for clangd.
+# Copying it to the source root is opt-in (scripts/configure-clangd.py),
+# a package build is isolated, and would replace it with paths into a virtual environment.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE INTERNAL "")
-
-# build-dir = "build/{wheel_tag}" varies per ABI, out of clangd's search
-# path, so symlink the file to the source root.
-add_custom_target(
-  symlink_compile_commands ALL
-  COMMAND ${CMAKE_COMMAND} -E create_symlink
-      ${CMAKE_BINARY_DIR}/compile_commands.json
-      ${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json
-  BYPRODUCTS ${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json
-  COMMENT "Symlinking compile_commands.json to source root"
-  VERBATIM)
+option(PALLADIUM_SYNC_COMPILE_COMMANDS
+  "Copy compile_commands.json to the source root" OFF)
+if(PROJECT_IS_TOP_LEVEL AND PALLADIUM_SYNC_COMPILE_COMMANDS)
+  add_custom_target(
+    sync_compile_commands ALL
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        ${CMAKE_BINARY_DIR}/compile_commands.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json
+    BYPRODUCTS ${CMAKE_CURRENT_SOURCE_DIR}/compile_commands.json
+    COMMENT "Syncing compile_commands.json to source root"
+    VERBATIM)
+endif()
 
 # find_package(Python) searches PATH, which may miss the project venv;
 # scikit-build-core sets $VIRTUAL_ENV. Override with -DPython_EXECUTABLE.
