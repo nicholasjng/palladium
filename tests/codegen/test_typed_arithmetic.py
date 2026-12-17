@@ -4,6 +4,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
 
 import palladium
 
@@ -234,3 +235,39 @@ def test_integer_extrema_do_not_lower_via_float(dtype):
     )
     assert "fmin(" not in source and "fmax(" not in source
     assert "INFINITY" not in source
+
+
+def _exp_tanh_source(**pallas_kwargs) -> str:
+    def kernel(x, out):
+        out[...] = jnp.tanh(jnp.exp(x[...]))
+
+    arg = jax.ShapeDtypeStruct((4,), np.float32)
+    return palladium.debug_msl(kernel, arg, out_shape=arg, **pallas_kwargs)
+
+
+@pytest.mark.parametrize("mode", [palladium.MathMode.FAST, palladium.MathMode.RELAXED])
+def test_approximate_math_modes_take_the_plain_functions(mode):
+    """A kernel that asks for approximate arithmetic gets Metal's plain exp and tanh,
+    inside the helper that repairs tanh's range as well; FAST is the default."""
+    source = _exp_tanh_source(compiler_params=palladium.CompilerParams(math_mode=mode))
+    assert "precise::" not in source
+    assert "pd_tanh(float(" in source and "exp(" in source
+    if mode == palladium.MathMode.FAST:
+        assert source == _exp_tanh_source()
+
+
+def test_safe_math_keeps_the_precise_functions():
+    """SAFE math is the request for accuracy: exp and tanh stay within 3 ulp."""
+    params = palladium.CompilerParams(math_mode=palladium.MathMode.SAFE)
+    source = _exp_tanh_source(compiler_params=params)
+    assert "precise::exp(" in source and "precise::tanh(" in source
+
+
+def test_the_emitter_rejects_an_unknown_math_mode():
+    def kernel(x, out):
+        out[...] = jnp.exp(x[...])
+
+    arg = jax.ShapeDtypeStruct((4,), np.float32)
+    spec = palladium.trace(pl.pallas_call(kernel, out_shape=arg), arg)
+    with pytest.raises(ValueError, match="math_mode"):
+        palladium.emit_msl(spec, math_mode="precise")

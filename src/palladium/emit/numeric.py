@@ -246,9 +246,13 @@ THREEFRY = (
 )
 
 
-# The plain exp, log, pow and sqrt are approximations under RELAXED and FAST
-# math: log(1 + 1e-7) is 40% off, exp and pow up to 60 ulp. The precise::
-# forms stay within 3 ulp and take as long on an M2.
+# Metal's plain exp, log, pow, sqrt and tanh are approximations: log(1 + 1e-7)
+# is 40% off, exp and pow up to 60 ulp, tanh 70. The precise:: forms stay
+# within 3 ulp, at a price: on an M2, a kernel that is mostly tanh took 6.7
+# times as long with them, and one of exp and log 1.8 times. The templates and
+# helpers spell the precise forms, and `math_functions` keeps them only in a
+# kernel that runs SAFE. A function that has to be precise in every mode is
+# spelled with its namespace, `metal::precise::`, which that pass leaves alone.
 ELEMENTWISE: dict[str, str] = {
     # binary
     "add": "({a} + {b})",
@@ -297,6 +301,22 @@ ELEMENTWISE: dict[str, str] = {
 }
 
 
+_FOLLOWS_MODE = re.compile(r"(?<!:)precise::")
+
+
+def math_functions(source: str, math_mode: str) -> str:
+    """`source` with the math functions a kernel running in `math_mode` gets.
+
+    SAFE keeps the precise forms. RELAXED and FAST ask Metal for approximate
+    arithmetic, so they take its plain, faster functions as well; the helpers
+    that repair a function's range, such as tanh past 44, stay in every mode,
+    and so does a function spelled `metal::precise::`.
+    """
+    if math_mode not in ("safe", "relaxed", "fast"):
+        raise ValueError(f"math_mode must be 'safe', 'relaxed' or 'fast', got {math_mode!r}")
+    return source if math_mode == "safe" else _FOLLOWS_MODE.sub("", source)
+
+
 def extremum(op: str, ctype: str, a: str, b: str) -> str:
     """A dtype-aware scalar minimum or maximum of `a` and `b`; `op` is "min" or "max".
 
@@ -342,7 +362,8 @@ def typed_expression(op: str, ctype: str) -> str | None:
     if op in ("min", "max"):
         return extremum(op, ctype, "{a}", "{b}")
     if op == "log2":
-        return f"{ctype}(precise::log2(float({{a}})))"
+        # In every mode: the plain log2 misses the 2 ulp the tests ask of FAST math.
+        return f"{ctype}(metal::precise::log2(float({{a}})))"
     if op == "one_minus_square":
         if ctype in ("int", "uint"):
             expr = "((1u + uint({a})) * (1u - uint({a})))"

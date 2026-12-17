@@ -212,7 +212,7 @@ def test_simdgroup_attention_stores_the_logsumexp():
     """A second output of max + log(sum) per row is stored by one lane per row."""
     msl = palladium.emit_msl(_logsumexp_spec(), dot_general="simdgroup")
     assert "device float* logsumexp [[buffer(4)]]" in msl
-    assert "_m[i] + precise::log(_l[i])" in msl
+    assert "_m[i] + metal::precise::log(_l[i])" in msl
 
 
 def test_attention_rejects_other_second_outputs():

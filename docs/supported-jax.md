@@ -156,7 +156,10 @@ the 8- and 16-bit integers, with operation-specific limits:
 float64 and int64 are rejected. `preferred_element_type` controls
 dot accumulation through the output dtype. Under SAFE math, floating extrema
 preserve NaNs and signed-zero ties; FAST permits compiler reassociation and
-does not promise those IEEE edge semantics. See [performance guidance](performance.md)
+does not promise those IEEE edge semantics. SAFE also selects Metal's precise
+exp, log, pow, sqrt and tanh, within 3 ulp; under RELAXED and FAST, the
+default, a kernel gets the plain ones, which are several times faster and up
+to 70 ulp off (`log(1 + 1e-7)` by 40%). See [performance guidance](performance.md)
 for numeric comparisons and measurement caveats.
 
 ## JAX transformations and backends
