@@ -676,10 +676,10 @@ without causing GPU faults. It covers already-failed and late-failed
 inputs, transitive chains, passthrough, empty and donated outputs, event
 errors, host reads, and handle destruction while work is pending. The
 target is excluded from the default build, so the wheel does not contain
-it. `tests/runtime/test_pjrt_native.py` builds it in the interpreter's
-build directory and runs it as part of `pytest`. By hand:
+it. `tests/runtime/test_pjrt_native.py` builds it in the developer tree of
+`scripts/configure-clangd.py` and runs it as part of `pytest`. By hand:
 
 ```sh
-cmake --build build/<wheel tag> --target palladium_pjrt_dependencies_test
-ctest --test-dir build/<wheel tag> -R pjrt_dependencies --output-on-failure
+cmake --build build/clangd --target palladium_pjrt_dependencies_test
+ctest --test-dir build/clangd -R pjrt_dependencies --output-on-failure
 ```
