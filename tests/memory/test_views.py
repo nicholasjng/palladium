@@ -238,3 +238,26 @@ def test_gridless_strided_block(metal_device):
     )
     np.testing.assert_array_equal(call(x), x[:, 2:3] * 2)
     np.testing.assert_array_equal(call(x), call.interpret(x))
+
+
+def test_large_input_block_is_read_in_place():
+    """A weight block over 64 elements stays a device view, though the loop reads it per step."""
+
+    def kernel(x_ref, w_ref, o_ref):
+        w = w_ref[...]
+        o_ref[...] = jax.lax.fori_loop(0, 4, lambda _, x: jnp.tanh(w @ x), x_ref[0])[None]
+
+    def source(width):
+        vector = pl.BlockSpec((1, width), lambda i: (i, 0))
+        return palladium.debug_msl(
+            kernel,
+            jax.ShapeDtypeStruct((32, width), jnp.float32),
+            jax.ShapeDtypeStruct((width, width), jnp.float32),
+            grid=(32,),
+            in_specs=[vector, pl.BlockSpec((width, width), lambda i: (0, 0))],
+            out_specs=vector,
+            out_shape=jax.ShapeDtypeStruct((32, width), jnp.float32),
+        )
+
+    assert "[144]" not in source(12)
+    assert "[64]" in source(8)

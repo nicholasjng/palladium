@@ -38,6 +38,10 @@ fusion enabled. The second pass can replace single-read immutable input
 copies with direct device reads. This is a resource heuristic, not a proof
 about the Metal compiler's register allocation.
 
+In both passes, a full-block load of an immutable, contiguous input over
+64 elements is read in place, however often it is read: copying a weight
+matrix into every thread cost 2x to 30x on an M2.
+
 ## 2. Assemble parameters and program-local Refs
 
 Primitive emission binds inputs, then outputs, to successive `[[buffer(k)]]`

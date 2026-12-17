@@ -12,6 +12,9 @@ from palladium.emit.core import Cursor, Environment, declare, emit_jaxpr, rule, 
 from palladium.emit.rules.control import _consumed_only_as_scan_xs
 from palladium.emit.rules.elementwise import _fuses_into_consumer
 
+# A full-block load of a readonly input over this many elements stays a device view.
+VIEW_ELEMENTS = 64
+
 
 @rule("get")
 def _rule_get(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
@@ -21,9 +24,10 @@ def _rule_get(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
     An indexed load from a read-only ref binds the pointer view instead
     of copying, since nothing writes through a `const device` ref. A
     full-block load binds the view only when each element is read once:
-    by a store, a fused elementwise consumer, or a scan taking it as xs.
-    A block reused inside a loop keeps the copy, and so does a block that
-    reaches past its array, whose reads are guarded.
+    by a store, a fused elementwise consumer, or a scan taking it as xs,
+    or when the block is over `VIEW_ELEMENTS`. A small block reused inside
+    a loop keeps the copy, and so does a block that reaches past its
+    array, whose reads are guarded.
     """
     indexer_args = eqn.params["tree"].unflatten(eqn.invars[1:])
     src = env.val(eqn.invars[0])
@@ -55,9 +59,11 @@ def _rule_get(env: Environment, cursor: Cursor, eqn: JaxprEqn) -> None:
 def _read_once(env: Environment, var, shape: tuple[int, ...], mapped: bool) -> bool:
     """Allow a readonly device view for scan-only xs or eligible single-use fused loads.
 
-    Scans slice their xs by pointer, which a `mapped` block does not have.
+    Scans slice their xs by pointer, which a `mapped` block does not have. A block
+    over `VIEW_ELEMENTS` is also read in place: copying a weight matrix into every
+    thread costs far more than reading it again.
     """
-    if not mapped and _consumed_only_as_scan_xs(env, var):
+    if not mapped and (math.prod(shape) > VIEW_ELEMENTS or _consumed_only_as_scan_xs(env, var)):
         return True
     if not env.fuse_loads:
         return False
